@@ -73,13 +73,19 @@ PAPER_SECTION_TO_MODULES: Dict[str, Tuple[str, ...]] = {
     ),
     "3.2_Benchmarks": ("src/benchmarks.py", "src/domain_docs_data.py", "src/domain_docs_extended.py"),
     "4_Stage1_CSPD": ("src/exp1_reproduce_cspd.py", "src/exp1b_cspd_final.py", "src/exp2_domain_doc_cl.py", "src/exp2b_doc_nll_cl.py"),
-    "5_Stage2_KVPD": ("src/exp3_cspd_acceleration.py", "src/exp4_doc_cl_breakthroughs.py", "src/exp5_doc_cl_stress_tests.py"),
+    "5_Stage2_KVPD": (
+        "src/exp3_cspd_acceleration.py",
+        "src/exp4_doc_cl_breakthroughs.py",
+        "src/exp5_doc_cl_stress_tests.py",
+        "src/exp13_microrag_and_longctx_doc_ablation.py",
+    ),
     "6_Stage3_CRSP": (
         "src/exp6_teacherfree_input_sp.py",
         "src/exp7_context_robust_sp.py",
         "src/exp8_kv_inversion_and_tf_cr_sp.py",
         "src/exp9_multiseed_cr_grpo_and_composition.py",
         "src/exp9b_postrl_crsp_and_composition.py",
+        "src/exp14_crsp_fixes_and_sensitivity.py",
     ),
     "7_LongContext_Order_Serving": (
         "src/exp10_long_context_attenuation_and_composition.py",
@@ -87,9 +93,12 @@ PAPER_SECTION_TO_MODULES: Dict[str, Tuple[str, ...]] = {
         "src/exp10c_fast_4096_e2e.py",
         "src/exp11_injection_order_ablation.py",
         "src/exp12_official_cspd_and_eos_upgrade.py",
+        "src/exp13_microrag_and_longctx_doc_ablation.py",
+        "src/exp14_crsp_fixes_and_sensitivity.py",
+        "src/exp15_second_backbone_and_sglang_serving.py",
         "tests/test_alignment_and_core.py",
     ),
-    "Figures_1_to_15": ("src/plot_paper_style_figures.py",),
+    "Figures_1_to_17": ("src/plot_paper_style_figures.py",),
 }
 
 

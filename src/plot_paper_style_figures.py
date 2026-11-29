@@ -1,6 +1,6 @@
 """
-Paper Reference: Reproduces All 15 Publication Figures (Figs. 1–15 -> docs/figures/pfig01..pfig15.png).
-Generate 15 clean, single-row, publication-grade figures strictly adhering to
+Paper Reference: Reproduces All 17 Publication Figures (Figs. 1–17 -> docs/figures/pfig01..pfig17.png).
+Generate 17 clean, single-row, publication-grade figures strictly adhering to
 the minimalist visual grammar and color palette of the manuscript:
   - pfig01_unified_overview.png
   - pfig02_cspd_continual_and_loo.png
@@ -17,6 +17,8 @@ the minimalist visual grammar and color palette of the manuscript:
   - pfig13_long_context_composition_and_doc_e2e.png
   - pfig14_injection_order_and_slot_permutations.png
   - pfig15_official_cspd_eos_and_pathway.png
+  - pfig16_second_backbone_and_vllm_serving.png
+  - pfig17_hyperparam_sensitivity.png
 
 All values are loaded directly from verified JSON artifacts; zero code-like
 ablation tags appear on any axis, legend, or annotation.
@@ -671,16 +673,62 @@ def make_pfig07():
 
 
 # ==============================================================================
-# FIG 8: Declarative Capacity Scaling & Policy Version Upgrade (mirrors Fig. 8 + 6b)
+# FIG 8: 5-Domain Micro-RAG 2x2 Ablation, Declarative Scaling & Version Upgrade
 # ==============================================================================
 def make_pfig08():
     d2b = load_res("exp2b_results.json")
     d4  = load_res("exp4_results.json")
     d5  = load_res("exp5_results.json")
+    d13 = load_res("exp13_results.json")
 
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(12.2, 3.9), gridspec_kw={"width_ratios": [1.0, 1.18], "wspace": 0.34})
+    fig, (ax0, ax1, ax2) = plt.subplots(1, 3, figsize=(16.0, 4.25), gridspec_kw={"width_ratios": [1.38, 0.90, 1.18], "wspace": 0.42})
 
-    # (a) Length scaling on HeliosPay v4.2 (mirrors paper Fig. 8)
+    # (a) 5-Domain Auto-Routed 2x2 Micro-RAG & Full-Doc RAG Ablation (exp13 Part A)
+    style_boxed(ax0, "y")
+    pA = d13["partA_5domain_ablation"]
+    strat_rows = [
+        ("Micro-RAG\nOnly",        "auto_micro_rag_only"),
+        ("KV-PD\nOnly",            "auto_kv_only"),
+        ("Std KV+MR\n(Simul.)",    "auto_kv_microrag_simul"),
+        ("Card-Aware\nKV+MR",      "auto_kv_cardaware_microrag_simul"),
+        ("KV+MR\n(Intent)",        "auto_kv_microrag_intent_split"),
+        ("Full-Doc\nNo-Think",     "auto_fulldoc_rag_nothink"),
+        ("Full-Doc\nThink",        "auto_fulldoc_rag_think"),
+    ]
+    xs = np.arange(len(strat_rows))
+    ws = 0.36
+    r_vals = [pA[k]["mean_rules"] for _, k in strat_rows]
+    f_vals = [pA[k]["mean_facts"] for _, k in strat_rows]
+    lat_ms = [pA[k]["ms_per_query"] for _, k in strat_rows]
+
+    ax0.axvspan(2.55, 3.45, color="#EEF7F6", alpha=0.85, zorder=0)
+    br = ax0.bar(xs - ws/2, r_vals, ws, color=BLUE, edgecolor=DARK, lw=0.5, label="5-dom Rules (%)", zorder=3)
+    bf = ax0.bar(xs + ws/2, f_vals, ws, color=TEAL, edgecolor=DARK, lw=0.5, label="5-dom Facts (%)", zorder=3)
+    br[2].set_color(RED)
+    br[3].set_color(GREEN)
+
+    for b, v in zip(br, r_vals):
+        ax0.text(b.get_x() + b.get_width()/2, v + 1.4, f"{v:.1f}", ha="center", va="bottom", fontsize=5.9,
+                 fontweight="bold" if v > 50 or v == 10.83 else "normal", color=RED if v == 10.83 else DARK)
+    for b, v in zip(bf, f_vals):
+        ax0.text(b.get_x() + b.get_width()/2, v + 1.4, f"{v:.0f}", ha="center", va="bottom", fontsize=5.9, color=TEAL)
+
+    # Latency annotation pills cleanly separated below top border
+    ax0.axhline(108.5, color="#D8DEE6", lw=0.7, ls=":", zorder=1)
+    ax0.text(3.0, 121.0, "Mean latency per query", ha="center", va="center", fontsize=6.0, color=GRAY, style="italic")
+    for i, ms in enumerate(lat_ms):
+        col = GREEN if i == 3 else (RED if ms > 2000 else DARK)
+        lbl = f"{ms:.0f}ms" if ms < 1000 else f"{ms/1000:.2f}s"
+        ax0.text(i, 113.5, lbl, ha="center", va="center", fontsize=5.8,
+                 fontweight="bold" if i in (3, 6) else "normal", color=col)
+    ax0.set_xticks(xs)
+    ax0.set_xticklabels([s[0] for s in strat_rows], fontsize=6.4)
+    ax0.set_ylabel("5-domain accuracy (%)")
+    ax0.set_ylim(0, 127)
+    ax0.set_title("(a) 5-domain 2×2 Micro-RAG & RAG ablation", pad=8)
+    ax0.legend(loc="lower right", frameon=True, facecolor="white", framealpha=0.94, edgecolor="#DDDDDD", fontsize=6.3, handlelength=1.3)
+
+    # (b) Length scaling on HeliosPay v4.2 (mirrors paper Fig. 8)
     style_boxed(ax1, "y")
     kv_lens = [8, 16, 32]
     kv_rules = [d4["runs"]["KV_A_L8_AdamW"]["A_heliospay"]["rules"],
@@ -698,26 +746,25 @@ def make_pfig08():
                 d2b["runs"]["stage1_PA"]["A_heliospay"]["overall"],
                 d2b["runs"]["cap_A_L256"]["A_heliospay"]["overall"]]
 
-    # Plot on log2 x-axis
-    ax1.plot(kv_lens, kv_rules, color=BLUE, marker="o", markersize=5.8, lw=1.9, label="KV-PD (Rules)", zorder=5)
-    ax1.plot(kv_lens, kv_ov,    color=LBLUE, marker="o", markersize=4.5, lw=1.5, linestyle="--", label="KV-PD (Overall)", zorder=4)
-    ax1.plot(sp_lens, sp_rules, color=ORANGE, marker="s", markersize=5.2, lw=1.7, label="Input-SP (Rules)", zorder=4)
-    ax1.plot(sp_lens, sp_ov,    color="#F2B086", marker="s", markersize=4.2, lw=1.4, linestyle="--", label="Input-SP (Overall)", zorder=3)
+    ax1.plot(kv_lens, kv_rules, color=BLUE, marker="o", markersize=5.4, lw=1.9, label="KV-PD (Rules)", zorder=5)
+    ax1.plot(kv_lens, kv_ov,    color=LBLUE, marker="o", markersize=4.3, lw=1.5, linestyle="--", label="KV-PD (Overall)", zorder=4)
+    ax1.plot(sp_lens, sp_rules, color=ORANGE, marker="s", markersize=4.8, lw=1.7, label="Input-SP (Rules)", zorder=4)
+    ax1.plot(sp_lens, sp_ov,    color="#F2B086", marker="s", markersize=4.0, lw=1.4, linestyle="--", label="Input-SP (Overall)", zorder=3)
     for lx, ly in zip(kv_lens, kv_rules):
-        ax1.annotate(f"{ly:.1f}", xy=(lx, ly), xytext=(0, 6), textcoords="offset points", ha="center", fontsize=7.6, fontweight="bold" if lx == 32 else "normal", color=BLUE)
+        ax1.annotate(f"{ly:.1f}", xy=(lx, ly), xytext=(0, 6), textcoords="offset points", ha="center", fontsize=7.0, fontweight="bold" if lx == 32 else "normal", color=BLUE)
     for lx, ly in zip(sp_lens, sp_ov):
         dy_sp = 6 if lx == 32 else (7 if lx == 128 else -12)
-        ax1.annotate(f"{ly:.1f}", xy=(lx, ly), xytext=(0, dy_sp), textcoords="offset points", ha="center", fontsize=7.4, color=ORANGE)
+        ax1.annotate(f"{ly:.1f}", xy=(lx, ly), xytext=(0, dy_sp), textcoords="offset points", ha="center", fontsize=6.9, color=ORANGE)
     ax1.set_xscale("log", base=2)
     ax1.set_xticks([8, 16, 32, 128, 256])
     ax1.set_xticklabels(["8", "16", "32", "128", "256"])
-    ax1.set_xlabel("Virtual prefix length (tokens / vectors, log scale)")
+    ax1.set_xlabel("Virtual prefix length (log scale)")
     ax1.set_ylabel("HeliosPay v4.2 accuracy (%)")
     ax1.set_ylim(-6, 80)
-    ax1.set_title("(a) Declarative capacity scaling", pad=8)
-    ax1.legend(loc="upper right", frameon=False, fontsize=7.4)
+    ax1.set_title("(b) Declarative capacity scaling", pad=8)
+    ax1.legend(loc="upper right", frameon=False, fontsize=6.7)
 
-    # (b) Policy Version Upgrade v4.2 -> v5.0 (diverging tornado: Left=Stale Leakage, Right=v5.0 Rules/Facts)
+    # (c) Policy Version Upgrade v4.2 -> v5.0 (diverging tornado)
     style_boxed(ax2, "x")
     vu = d5["version_upgrade"]
     v_items = [
@@ -735,27 +782,27 @@ def make_pfig08():
 
     b_r = ax2.barh(y + h/2, v_r, h, color=BLUE, label="v5.0 Rules acc. (%)", zorder=3)
     b_f = ax2.barh(y - h/2, v_f, h, color=TEAL, label="v5.0 Facts acc. (%)", zorder=3)
-    b_s = ax2.barh(y,       v_s, 0.56, color=RED, label="Stale v4.2 rule leakage (%)", zorder=3)
+    b_s = ax2.barh(y,       v_s, 0.56, color=RED, label="Stale v4.2 leakage (%)", zorder=3)
     ax2.axvline(0, color="#222222", lw=0.9)
     for b, v in zip(b_r, v_r):
         if v > 0:
-            ax2.text(v + 1.8, b.get_y() + b.get_height()/2, f"{v:.1f}", va="center", ha="left", fontsize=7.4, fontweight="bold" if v >= 83 else "normal")
+            ax2.text(v + 1.8, b.get_y() + b.get_height()/2, f"{v:.1f}", va="center", ha="left", fontsize=6.9, fontweight="bold" if v >= 83 else "normal")
     for b, v in zip(b_f, v_f):
         if v > 0:
-            ax2.text(v + 1.8, b.get_y() + b.get_height()/2, f"{v:.1f}", va="center", ha="left", fontsize=7.3, color=TEAL)
+            ax2.text(v + 1.8, b.get_y() + b.get_height()/2, f"{v:.1f}", va="center", ha="left", fontsize=6.8, color=TEAL)
     for b, v in zip(b_s, v_s):
         if v < 0:
-            ax2.text(v - 2.0, b.get_y() + b.get_height()/2, f"{abs(v):.1f}%", va="center", ha="right", fontsize=7.6, fontweight="bold", color=RED)
+            ax2.text(v - 2.0, b.get_y() + b.get_height()/2, f"{abs(v):.1f}%", va="center", ha="right", fontsize=7.0, fontweight="bold", color=RED)
         else:
-            ax2.text(-2.0, b.get_y() + b.get_height()/2, "0.0%", va="center", ha="right", fontsize=7.1, color=GRAY)
+            ax2.text(-2.0, b.get_y() + b.get_height()/2, "0.0%", va="center", ha="right", fontsize=6.6, color=GRAY)
     ax2.set_yticks(y)
-    ax2.set_yticklabels([it[0] for it in v_items], fontsize=7.9)
-    ax2.set_xlim(-78, 118)
+    ax2.set_yticklabels([it[0] for it in v_items], fontsize=7.2)
+    ax2.set_xlim(-82, 118)
     ax2.set_xticks([-50, -25, 0, 25, 50, 75, 100])
     ax2.set_xticklabels(["50", "25", "0", "25", "50", "75", "100"])
     ax2.set_xlabel("Stale leakage (%)  |  v5.0 accuracy (%)")
-    ax2.set_title("(b) Policy upgrade (v4.2 -> v5.0) & 4-token delta patch", pad=8)
-    ax2.legend(loc="lower left", frameon=False, fontsize=7.2)
+    ax2.set_title("(c) Policy upgrade (v4.2 → v5.0) & 4-tok patch", pad=26)
+    ax2.legend(loc="upper center", bbox_to_anchor=(0.48, 1.085), ncol=3, frameon=False, fontsize=6.0, handlelength=1.1, columnspacing=0.55)
 
     path = os.path.join(OUT, "pfig08_kvpd_scaling_and_delta_upgrade.png")
     fig.savefig(path)
@@ -861,45 +908,49 @@ def make_pfig09():
 def make_pfig10():
     d9  = load_res("exp9_results.json")
     d9b = load_res("exp9b_results.json")
+    d14 = load_res("exp14_results.json")
     s9  = d9["track1_ifeval96_summary"]
     s9b = d9b["ifeval96_multiseed_summary"]
-    ev9b = d9b["ifeval96_evals"]
     ib9  = d9["track1_ifbench64"]
     ib9b = d9b["ifbench64_evals"]
+    s14a = d14["partA_alg2_aligned_ref_3seed"]["summary"]
+    s14b = d14["partB_alg1_3seed_and_postrag"]["summary_ifeval96"]
 
-    fig, (ax1, ax2, ax3) = plt.subplots(1, 3, figsize=(14.4, 4.1), gridspec_kw={"width_ratios": [1.15, 1.15, 0.95], "wspace": 0.34})
+    fig, (ax1, ax2, ax3) = plt.subplots(1, 3, figsize=(15.0, 4.25), gridspec_kw={"width_ratios": [1.22, 1.08, 1.05], "wspace": 0.34})
 
-    # (a) 3-Seed IFEval96 Stability (Mean +/- SD + seed dots)
+    # (a) 3-Seed IFEval96 Stability (including Alg. 2 Aligned-Ref Fix & Alg. 1 3-Seed!)
     style_boxed(ax1, "y")
     bare96 = d9["track1_ifeval96_multiseed"]["Bare_Student"]["prompt_strict"]
     m_items = [
-        ("Self-Boot\n(Pre-Q)",    s9["P2_Stage1_TF3"]["strict_mean"],       s9["P2_Stage1_TF3"]["strict_std"],       s9["P2_Stage1_TF3"]["strict_per_seed"],       LBLUE),
-        ("Multi-GRPO\n(Pre-Q)",   s9["P2_Cold_TF2_step10"]["strict_mean"],  s9["P2_Cold_TF2_step10"]["strict_std"],  s9["P2_Cold_TF2_step10"]["strict_per_seed"],  ORANGE),
-        ("Alg. 2\n(Pre-Q)",       s9["P2_Full_AlgB_step10"]["strict_mean"], s9["P2_Full_AlgB_step10"]["strict_std"], s9["P2_Full_AlgB_step10"]["strict_per_seed"], GREEN),
-        ("Direct L64\n(Pre-Q)",   s9b["P2_PostRL_Direct_L64"]["strict_mean"],s9b["P2_PostRL_Direct_L64"]["strict_std"],s9b["P2_PostRL_Direct_L64"]["strict_per_seed"],BLUE),
-        ("Alg. 2*\n(Post-Q)",     s9["P4_Full_AlgB_step10"]["strict_mean"], s9["P4_Full_AlgB_step10"]["strict_std"], s9["P4_Full_AlgB_step10"]["strict_per_seed"], RED),
-        ("Direct L64\n(Post-Q)",  s9b["P4_PostRL_Direct_L64"]["strict_mean"],s9b["P4_PostRL_Direct_L64"]["strict_std"],s9b["P4_PostRL_Direct_L64"]["strict_per_seed"],BLUE),
-        ("Alg. 1 L64\n(Post-Q)",  ev9b["P4_PostRL_KVInv2_L64"]["prompt_strict"], 0.0, [], TEAL),
+        ("Self-Boot\n(Pre-Q)",     s9["P2_Stage1_TF3"]["strict_mean"],       s9["P2_Stage1_TF3"]["strict_std"],       s9["P2_Stage1_TF3"]["strict_per_seed"],       LBLUE),
+        ("GRPO\n(Pre-Q)",          s9["P2_Cold_TF2_step10"]["strict_mean"],  s9["P2_Cold_TF2_step10"]["strict_std"],  s9["P2_Cold_TF2_step10"]["strict_per_seed"],  ORANGE),
+        ("Alg. 2\n(Pre-Q)",        s9["P2_Full_AlgB_step10"]["strict_mean"], s9["P2_Full_AlgB_step10"]["strict_std"], s9["P2_Full_AlgB_step10"]["strict_per_seed"], GREEN),
+        ("Alg. 2 Fix\n(Pre-Q)",    s14a["pre_query_mean"],                   s14a["pre_query_std"],                   s14a["pre_query_list"],                       "#1E8449"),
+        ("Alg. 2*\n(Post-Q)",      s9["P4_Full_AlgB_step10"]["strict_mean"], s9["P4_Full_AlgB_step10"]["strict_std"], s9["P4_Full_AlgB_step10"]["strict_per_seed"], RED),
+        ("Alg. 2 Fix\n(Post-Q)",   s14a["post_query_mean"],                  s14a["post_query_std"],                  s14a["post_query_list"],                      GREEN),
+        ("Direct L64\n(Post-Q)",   s9b["P4_PostRL_Direct_L64"]["strict_mean"],s9b["P4_PostRL_Direct_L64"]["strict_std"],s9b["P4_PostRL_Direct_L64"]["strict_per_seed"],BLUE),
+        ("Alg. 1 L64\n(Post-Q)",   s14b["post_query_mean"],                  s14b["post_query_std"],                  s14b["post_query_list"],                      TEAL),
     ]
     xm = np.arange(len(m_items))
     for i, (lbl, m, sd, pts, col) in enumerate(m_items):
         ax1.bar(i, m, width=0.58, color=col, alpha=0.88, zorder=3)
-        if sd > 0:
-            ax1.errorbar(i, m, yerr=sd, fmt="none", ecolor=DARK, elinewidth=1.1, capsize=3.5, zorder=5)
-            for j, p in enumerate(pts):
-                ax1.scatter(i + (j - 1)*0.11, p, color="white", edgecolor=DARK, s=20, lw=0.8, zorder=6)
-            top_y = max(m + sd, max(pts)) + 1.8
-            ax1.text(i, top_y, f"{m:.1f}\n±{sd:.1f}", ha="center", va="bottom", fontsize=6.9)
-        else:
-            ax1.text(i, m + 1.8, f"{m:.1f}\n(1-seed)", ha="center", va="bottom", fontsize=6.8)
+        ax1.errorbar(i, m, yerr=sd, fmt="none", ecolor=DARK, elinewidth=1.05, capsize=3.0, zorder=5)
+        for j, p in enumerate(pts):
+            ax1.scatter(i + (j - 1)*0.11, p, color="white", edgecolor=DARK, s=18, lw=0.75, zorder=6)
+        top_y = max(m + sd, max(pts)) + 1.6
+        ax1.text(i, top_y, f"{m:.1f}\n±{sd:.1f}", ha="center", va="bottom", fontsize=6.1)
     ax1.axhline(bare96, color=GRAY, linestyle="--", lw=1.1, label=f"Frozen backbone ({bare96:.1f}%)")
     ax1.axvline(3.5, color=GRAY, linestyle=":", lw=0.9)
+    ax1.annotate("+13.2 pp\nKL ↓29.3×", xy=(5, 75.5), xytext=(5.6, 84.5), ha="center",
+                 fontsize=6.0, fontweight="bold", color=GREEN,
+                 arrowprops=dict(arrowstyle="->", color=GREEN, lw=0.9),
+                 bbox=dict(boxstyle="round,pad=0.14", fc="#EFFAF3", ec=GREEN, lw=0.55))
     ax1.set_xticks(xm)
-    ax1.set_xticklabels([it[0] for it in m_items], fontsize=6.2)
+    ax1.set_xticklabels([it[0] for it in m_items], fontsize=5.8)
     ax1.set_ylabel("IFEval Prompt Strict Acc. (%, N=96)")
-    ax1.set_ylim(30, 86)
-    ax1.set_title("(a) 3-seed stability (*Post-Q ref. mismatch)", pad=22)
-    ax1.legend(loc="upper center", bbox_to_anchor=(0.5, 1.11), frameon=False, fontsize=7.5)
+    ax1.set_ylim(30, 92)
+    ax1.set_title("(a) 3-seed stability (*ref. mismatch vs aligned fix)", pad=22)
+    ax1.legend(loc="upper center", bbox_to_anchor=(0.5, 1.11), frameon=False, fontsize=7.3)
 
     # (b) Scaled IFBench (N=64) plane (Completed Precision vs Overall Strict)
     style_boxed(ax2, "both")
@@ -907,7 +958,7 @@ def make_pfig10():
         ("Frozen backbone",          ib9["Bare_Student"],               GRAY,   "s", (-50, 14)),
         ("Source KV-PD (Start)",     ib9b["P0_KV_PostRL_IF_L16"],       PURPLE, "D", (-26, -28)),
         ("Multi-GRPO (Post-Q)",      ib9["P4_Cold_TF2"],                RED,    "v", (8, -6)),
-        ("Alg. 2 TF-CRSP (Post-Q)",  ib9["P4_Full_AlgB"],               ORANGE, "^", (-95, -16)),
+        ("Alg. 2 L128 (Post-Q)",     d14["partA_alg2_aligned_ref_3seed"]["l128_postrag"]["ifbench64_postquery"], ORANGE, "^", (-96, -20)),
         ("Direct CRSP L64 (Pre-Q)",  ib9b["P2_PostRL_Direct_L64"],      LBLUE,  "o", (10, -14)),
         ("Direct CRSP L256 (Post-Q)",ib9b["P4_PostRL_Direct_L256"],     BLUE,   "o", (-112, 16)),
         ("Alg. 1 L256 (Pre-Q)",      ib9b["P2_PostRL_KVInv2_L256"],     TEAL,   "P", (12, 13)),
@@ -916,10 +967,10 @@ def make_pfig10():
     ]
     for lbl, rec, col, mk, offset in pts:
         sx, sy = rec["closed_acc"], rec["prompt_strict"]
-        ms = 140 if mk == "*" else 56
+        ms = 140 if mk == "*" else 54
         ax2.scatter(sx, sy, color=col, marker=mk, s=ms, edgecolor=DARK, lw=0.7, zorder=5)
         ax2.annotate(f"{lbl}\n({sy:.1f}%, {sx:.1f}%)", xy=(sx, sy), xytext=offset,
-                     textcoords="offset points", fontsize=6.6, color="#1A1A1A",
+                     textcoords="offset points", fontsize=6.4, color="#1A1A1A",
                      arrowprops=dict(arrowstyle="->", color=GRAY, lw=0.6))
     ax2.set_xlabel("Completed-response precision (%)")
     ax2.set_ylabel("IFBench Prompt Strict Acc. (%, N=64)")
@@ -927,16 +978,18 @@ def make_pfig10():
     ax2.set_ylim(29, 58)
     ax2.set_title("(b) IFBench (N=64) accuracy vs. completed precision", pad=22)
 
-    # (c) Adversarial Post-RAG 4-tier horizontal bars (mirrors paper Fig. 6a!)
+    # (c) Adversarial Post-RAG 6-row horizontal bars (including Alg. 1 L=64 & Alg. 2 L=128!)
     style_boxed(ax3, "x")
     p3_rows = [
-        ("Direct CRSP\n(L=256)",        ib9b["P3_PostRL_Direct_L256"],  BLUE),
-        ("KV-Inv-CRSP\n(Alg. 1, L=256)",ib9b["P3_PostRL_KVInv2_L256"],  TEAL),
-        ("Frozen\nbackbone",            ib9b["P3_Bare_Student"],        GRAY),
-        ("Two-Stage TF\n(Alg. 2, L=64)",ib9b["P3_ZeroPostRL_AlgB_L64"], ORANGE),
+        ("Alg. 1 (L=64)\n[2-stage]",    d14["partB_alg1_3seed_and_postrag"]["ifbench64_postrag"],                     GREEN),
+        ("Direct CRSP\n(L=256)",        ib9b["P3_PostRL_Direct_L256"],                                                BLUE),
+        ("Alg. 1\n(L=256)",             ib9b["P3_PostRL_KVInv2_L256"],                                                TEAL),
+        ("Alg. 2 Fix\n(L=128)",         d14["partA_alg2_aligned_ref_3seed"]["l128_postrag"]["ifbench64_postrag_420"], "#D98829"),
+        ("Frozen\nbackbone",            ib9b["P3_Bare_Student"],                                                      GRAY),
+        ("Alg. 2\n(L=64)",              ib9b["P3_ZeroPostRL_AlgB_L64"],                                               ORANGE),
     ]
     y3 = np.arange(len(p3_rows))[::-1]
-    h3 = 0.35
+    h3 = 0.36
     s3 = [r[1]["prompt_strict"] for r in p3_rows]
     c3 = [r[1]["closed_acc"]    for r in p3_rows]
     cols3 = [r[2] for r in p3_rows]
@@ -944,15 +997,15 @@ def make_pfig10():
     b_c3 = ax3.barh(y3 - h3/2, c3, h3, color=LBLUE, edgecolor=BLUE, lw=0.6, alpha=0.85, label="Completed precision (%)", zorder=3)
     ax3.axvline(ib9b["P3_Bare_Student"]["prompt_strict"], color=GRAY, linestyle=":", lw=0.9)
     for b, v in zip(b_s3, s3):
-        ax3.text(v + 1.5, b.get_y() + b.get_height()/2, f"{v:.1f}", va="center", ha="left", fontsize=7.4, fontweight="bold" if v > 45 else "normal")
+        ax3.text(v + 1.4, b.get_y() + b.get_height()/2, f"{v:.1f}", va="center", ha="left", fontsize=6.8, fontweight="bold" if v > 46 else "normal")
     for b, v in zip(b_c3, c3):
-        ax3.text(v + 1.5, b.get_y() + b.get_height()/2, f"{v:.1f}", va="center", ha="left", fontsize=7.2, color="#2C5282")
+        ax3.text(v + 1.4, b.get_y() + b.get_height()/2, f"{v:.1f}", va="center", ha="left", fontsize=6.6, color="#2C5282")
     ax3.set_yticks(y3)
-    ax3.set_yticklabels([r[0] for r in p3_rows], fontsize=7.7)
-    ax3.set_xlim(0, 86)
-    ax3.set_xlabel("Adversarial Post-RAG accuracy (%)")
-    ax3.set_title("(c) Adversarial Post-RAG (+420 tok)", pad=22)
-    ax3.legend(loc="upper center", bbox_to_anchor=(0.48, 1.11), ncol=2, frameon=False, fontsize=7.1, handlelength=1.4, columnspacing=0.8)
+    ax3.set_yticklabels([r[0] for r in p3_rows], fontsize=7.0)
+    ax3.set_xlim(0, 92)
+    ax3.set_xlabel("Post-RAG accuracy (%, +420 tok)")
+    ax3.set_title("(c) Post-RAG noise (+420 tok)", pad=22)
+    ax3.legend(loc="upper center", bbox_to_anchor=(0.48, 1.11), ncol=2, frameon=False, fontsize=6.9, handlelength=1.4, columnspacing=0.8)
 
     path = os.path.join(OUT, "pfig10_crsp_multiseed_and_scaled_ifbench64.png")
     fig.savefig(path)
@@ -1283,39 +1336,43 @@ def make_pfig13():
     ax2.set_title("(b) End-to-end dual accuracy at L=4096", pad=10)
     ax2.legend(loc="upper right", ncol=2, frameon=True, facecolor="white", framealpha=0.94, edgecolor="#DDDDDD", fontsize=6.3, handlelength=1.4, columnspacing=0.65)
 
-    # (c) Zero-Leakage Document KV-PD (HeliosPay v4.2, N=36) Under Long Context (0 -> 4k)
+    # (c) Zero-Leakage Document KV-PD, Micro-RAG Only & LongRand KV-PD (0 -> 4k)
     style_boxed(ax3, "both")
+    d13 = load_res("exp13_results.json")
     ld = ["0", "1024", "2048", "4096"]
     xd = np.arange(len(ld))
     xtd = ["0", "1k", "2k", "4k"]
     de = d10b["partE_doc_kvpd_longctx"]
+    d13c = d13["partC_longctx_doc36"]
 
-    r_kv32 = [de[L]["KVPD_L32_Only"]["rule_acc"]     for L in ld]
-    r_kv16 = [de[L]["KVPD_L16_Only"]["rule_acc"]     for L in ld]
-    f_rag32 = [de[L]["KVPD_L32_MicroRAG"]["fact_acc"] for L in ld]
-    f_rag16 = [de[L]["KVPD_L16_MicroRAG"]["fact_acc"] for L in ld]
+    r_kv32 = [de[L]["KVPD_L32_Only"]["rule_acc"]            for L in ld]
+    r_lr32 = [d13c[L]["KVPD_L32_LongRand_Only"]["rule_acc"] for L in ld]
+    f_rag32 = [de[L]["KVPD_L32_MicroRAG"]["fact_acc"]       for L in ld]
+    f_card  = [d13c[L]["MicroRAG_Card_Only"]["fact_acc"]    for L in ld]
+    f_snip  = [d13c[L]["MicroRAG_Snippet_Only"]["fact_acc"] for L in ld]
     r_man = [de["0"]["InContext_Manual_P0"]["rule_acc"], de["4096"]["InContext_Manual_P0"]["rule_acc"]]
-    f_man = [de["0"]["InContext_Manual_P0"]["fact_acc"], de["4096"]["InContext_Manual_P0"]["fact_acc"]]
 
-    ax3.plot(xd, f_rag32, "-o",  color=TEAL,   lw=2.0, ms=4.8, label="KV-PD L=32 + Micro-RAG (facts)", zorder=5)
-    ax3.plot(xd, f_rag16, "--^", color=GREEN,  lw=1.7, ms=4.6, label="KV-PD L=16 + Micro-RAG (facts)", zorder=4)
-    ax3.plot([0, 3], f_man, ":D", color=GRAY,  lw=1.5, ms=4.5, label="Full Manual Start (facts)",      zorder=3)
-    ax3.plot(xd, r_kv32,  "-s",  color=PURPLE, lw=2.0, ms=4.8, label="KV-PD L=32 Start (rules)",       zorder=5)
-    ax3.plot(xd, r_kv16,  "--s", color=ORANGE, lw=1.7, ms=4.4, label="KV-PD L=16 Start (rules)",       zorder=4)
-    ax3.plot([0, 3], r_man, ":x", color=RED,   lw=1.7, ms=5.2, label="Full Manual Start (rules)",      zorder=4)
+    ax3.plot(xd, f_card,  "-^",  color=BLUE,   lw=1.8, ms=4.6, label="Micro-RAG Card only (facts; 0% R)", zorder=5)
+    ax3.plot(xd, f_snip,  "--d", color=GREEN,  lw=1.6, ms=4.3, label="Micro-RAG Snippet only (facts; 0% R)", zorder=4)
+    ax3.plot(xd, f_rag32, "-o",  color=TEAL,   lw=1.9, ms=4.6, label="KV-PD L=32 + Micro-RAG (facts)", zorder=5)
+    ax3.plot(xd, r_lr32,  "-v",  color=RED,    lw=2.0, ms=5.0, label="Prefix-Rand KV-PD L=32 (rules)", zorder=6)
+    ax3.plot(xd, r_kv32,  "--s", color=PURPLE, lw=1.7, ms=4.6, label="Short-ctx KV-PD L=32 (rules)", zorder=4)
+    ax3.plot([0, 3], r_man, ":x", color=ORANGE, lw=1.6, ms=5.0, label="Full Manual Start (rules, no-think)", zorder=3)
 
-    ax3.annotate("Query-adjacent Micro-RAG:\n91.7% facts @ 4k", xy=(3, f_rag32[-1]), xytext=(1.35, 107.0), ha="center",
-                 arrowprops=dict(arrowstyle="->", color=TEAL, lw=1.0), fontsize=6.6, fontweight="bold", color=TEAL)
-    ax3.annotate("Short-ctx KV-PD rules\ndrop to 0% at ≥1k", xy=(1.0, 0.8), xytext=(1.95, 18.0), ha="center",
-                 arrowprops=dict(arrowstyle="->", color=PURPLE, lw=1.0), fontsize=6.6, fontweight="bold", color=PURPLE,
-                 bbox=dict(boxstyle="round,pad=0.16", fc="#F6F2FA", ec=PURPLE, lw=0.6))
+    ax3.annotate("Query-adjacent Micro-RAG:\n83.3–100% facts, 0% rules", xy=(2.0, f_card[2]), xytext=(1.55, 108.5), ha="center",
+                 arrowprops=dict(arrowstyle="->", color=BLUE, lw=0.95), fontsize=6.1, fontweight="bold", color=BLUE)
+    ax3.annotate("Prefix-rand KV-PD:\n45.8% @ 2k, 29.2% @ 4k", xy=(2.0, r_lr32[2]), xytext=(2.15, 57.5), ha="center",
+                 arrowprops=dict(arrowstyle="->", color=RED, lw=0.95), fontsize=6.0, fontweight="bold", color=RED,
+                 bbox=dict(boxstyle="round,pad=0.14", fc="#FDF2F2", ec=RED, lw=0.55))
+    ax3.annotate("Short-ctx → 0% at ≥1k", xy=(2.0, 0.8), xytext=(2.42, 11.5), ha="center",
+                 arrowprops=dict(arrowstyle="->", color=PURPLE, lw=0.9), fontsize=5.8, fontweight="bold", color=PURPLE)
     ax3.set_xticks(xd)
     ax3.set_xticklabels(xtd)
     ax3.set_xlabel("Preceding context length (tokens)")
     ax3.set_ylabel("HeliosPay v4.2 accuracy (%)")
-    ax3.set_ylim(-6, 120)
-    ax3.set_title("(c) Private-doc KV-PD (0 → 4k)", pad=10)
-    ax3.legend(loc="center right", bbox_to_anchor=(0.99, 0.45), frameon=True, facecolor="white", framealpha=0.95, edgecolor="#DDDDDD", fontsize=6.1, handlelength=1.6)
+    ax3.set_ylim(-6, 122)
+    ax3.set_title("(c) Private-doc KV-PD & Micro-RAG (0 → 4k)", pad=10)
+    ax3.legend(loc="lower left", bbox_to_anchor=(0.01, 0.01), frameon=True, facecolor="white", framealpha=0.93, edgecolor="#DDDDDD", fontsize=5.2, handlelength=1.4)
 
     path = os.path.join(OUT, "pfig13_long_context_composition_and_doc_e2e.png")
     fig.savefig(path)
@@ -1583,9 +1640,11 @@ def make_pfig15():
                edgecolor="#DDDDDD", fontsize=5.5, handlelength=1.5, labelspacing=0.25)
 
     # ------------------------------------------------------------------
-    # (c) Complete-EOS Upgrade on KV-PD (Start) Across All 6 E2E Benchmarks
+    # (c) Complete-EOS Upgrade: KV-PD (Start) & 100-Step Alg. 1 (Split)
     # ------------------------------------------------------------------
     style_boxed(ax3, grid="y")
+    d14 = load_res("exp14_results.json")
+    e14 = d14["partC_eos_alg1_100steps"]["e2e"]
     b_labels = ["MATH\nL=0", "MATH\nL=4096", "IFBench\nL=0", "IFBench\nL=4096", "IFEval\nL=0", "IFEval\nL=4096"]
     trunc_vals = [
         d10c["e2e_math32"]["0"]["KVPD_Math_P0"]["acc"],
@@ -1603,38 +1662,250 @@ def make_pfig15():
         d12["partE_e2e_benchmarks"]["ifeval48"]["0"]["KVPD_IF_EOS@P0"]["prompt_strict"],
         d12["partE_e2e_benchmarks"]["ifeval48"]["4096"]["KVPD_IF_EOS@P0"]["prompt_strict"],
     ]
+    alg1_100 = [
+        e14["0"]["MATH32"]["acc"],
+        e14["4096"]["MATH32"]["acc"],
+        e14["0"]["IFBench32"]["prompt_strict"],
+        e14["4096"]["IFBench32"]["prompt_strict"],
+        e14["0"]["IFEval48"]["prompt_strict"],
+        e14["4096"]["IFEval48"]["prompt_strict"],
+    ]
 
     x3 = np.arange(len(b_labels))
-    w3 = 0.36
-    c1 = ax3.bar(x3 - w3/2, trunc_vals, w3, color="#C9B3DC", edgecolor=DARK, lw=0.5, label="Truncated traces (512 tok)", zorder=3)
-    c2 = ax3.bar(x3 + w3/2, eos_vals,   w3, color=PURPLE,    edgecolor=DARK, lw=0.5, label="Complete traces (</think>+EOS)", zorder=3)
+    w3 = 0.27
+    c1 = ax3.bar(x3 - w3, trunc_vals, w3, color="#C9B3DC", edgecolor=DARK, lw=0.45, label="KV-PD Trunc (512 tok)", zorder=3)
+    c2 = ax3.bar(x3,      eos_vals,   w3, color=PURPLE,    edgecolor=DARK, lw=0.45, label="KV-PD Complete EOS", zorder=3)
+    c3 = ax3.bar(x3 + w3, alg1_100,   w3, color=TEAL,      edgecolor=DARK, lw=0.45, label="Alg. 1 Complete (100 st)", zorder=3)
 
     for b, v in zip(c1, trunc_vals):
-        ax3.text(b.get_x() + b.get_width()/2, v + 1.1, f"{v:.1f}", ha="center", va="bottom", fontsize=6.2, color=GRAY)
+        ax3.text(b.get_x() + b.get_width()/2, v + 1.0, f"{v:.0f}", ha="center", va="bottom", fontsize=5.5, color=GRAY)
     for b, v in zip(c2, eos_vals):
-        ax3.text(b.get_x() + b.get_width()/2, v + 1.1, f"{v:.1f}", ha="center", va="bottom", fontsize=6.4, fontweight="bold", color=DARK)
-
-    for i, (t_v, e_v) in enumerate(zip(trunc_vals, eos_vals)):
-        dlt = e_v - t_v
-        hi = max(t_v, e_v)
-        txt = f"+{dlt:.1f}" if dlt > 0.05 else "0.0"
-        col = GREEN if dlt > 0.05 else GRAY
-        ax3.text(i, hi + 7.2, txt, ha="center", va="bottom", fontsize=6.4, fontweight="bold", color=col)
+        ax3.text(b.get_x() + b.get_width()/2, v + 1.0, f"{v:.1f}", ha="center", va="bottom", fontsize=5.6, color=PURPLE)
+    for b, v in zip(c3, alg1_100):
+        ax3.text(b.get_x() + b.get_width()/2, v + 1.0, f"{v:.1f}", ha="center", va="bottom", fontsize=5.7, fontweight="bold", color=TEAL)
 
     mean_t = float(np.mean(trunc_vals))
     mean_e = float(np.mean(eos_vals))
-    ax3.text(0.02, 0.965, f"6-task mean: {mean_t:.1f}% → {mean_e:.1f}% (+{mean_e - mean_t:.1f} pp)\nCompleted traces: 66.1% → 72.8% (+6.7 pp)",
-             transform=ax3.transAxes, ha="left", va="top", fontsize=5.7, fontweight="bold", color=PURPLE,
-             bbox=dict(boxstyle="round,pad=0.18", fc="#F7F2FA", ec=PURPLE, lw=0.6))
+    mean_a = float(np.mean(alg1_100))
+    ax3.text(0.02, 0.965, f"KV-PD mean: {mean_t:.1f}% → {mean_e:.1f}% (+{mean_e - mean_t:.1f} pp)\nAlg. 1 (100 st) mean: {mean_a:.1f}% (L=4k MATH 71.9%)",
+             transform=ax3.transAxes, ha="left", va="top", fontsize=5.5, fontweight="bold", color=TEAL,
+             bbox=dict(boxstyle="round,pad=0.18", fc="#EEF7F6", ec=TEAL, lw=0.55))
 
     ax3.set_xticks(x3)
-    ax3.set_xticklabels(b_labels, fontsize=6.8)
+    ax3.set_xticklabels(b_labels, fontsize=6.6)
     ax3.set_ylabel("End-to-end strict accuracy (%)")
     ax3.set_ylim(0, 122)
-    ax3.set_title("(c) Complete-trajectory upgrade (KV-PD, Start)", pad=9)
-    ax3.legend(loc="upper right", frameon=True, facecolor="white", framealpha=0.95, edgecolor="#DDDDDD", fontsize=5.7, handlelength=1.2)
+    ax3.set_title("(c) Complete-trajectory upgrade (KV-PD & 100-st Alg. 1)", pad=9)
+    ax3.legend(loc="upper right", frameon=True, facecolor="white", framealpha=0.95, edgecolor="#DDDDDD", fontsize=5.4, handlelength=1.2)
 
     path = os.path.join(OUT, "pfig15_official_cspd_eos_and_pathway.png")
+    fig.savefig(path)
+    plt.close(fig)
+    print("Saved:", path)
+
+
+# ==============================================================================
+# FIG 16: 7.62B Cross-Architecture Validation & Live vLLM Multi-Tenant APC
+# ==============================================================================
+def make_pfig16():
+    d15 = load_res("exp15_results.json")
+    pA = d15["partA_second_backbone"]
+    pB = d15["partB_live_vllm_serving"]
+
+    fig, (ax1, ax2, ax3) = plt.subplots(1, 3, figsize=(15.6, 4.35), gridspec_kw={"width_ratios": [1.12, 1.05, 1.18], "wspace": 0.34})
+
+    # (a) 7.62B Eurus-2-7B-PRIME 6-Slot Robustness
+    style_boxed(ax1, "both")
+    slots = ["Start", "PostSys", "PreQuery", "PostRAG", "PostQuery", "LongOffset"]
+    s_lbls = ["Start", "Post-\nSys", "Pre-\nQuery", "Post-\nRAG", "Post-\nQuery", "Long\nOffset"]
+    x1 = np.arange(len(slots))
+    s6 = pA["six_slots"]
+    series_a = [
+        ("Direct_CRSP",   BLUE,   "-o",  "Direct CRSP (L=128, NS +59.2%)"),
+        ("Alg1_CRSP_L64", TEAL,   "-^",  "Alg. 1 CRSP (L=64, drift 0.012)"),
+        ("KVPD_L16",      PURPLE, "-D",  "KV-PD Start (L=16, 1.69× fast)"),
+        ("PR_CSPD",       ORANGE, "--s", "PR-CSPD (L=128, NS +44.3%)"),
+        ("StartOnly_SP",  GRAY,   ":x",  "Start-Only SP (NS +35.6%)"),
+    ]
+    for key, col, fmt, lbl in series_a:
+        vals = [s6[key][s]["g_ctx"] for s in slots]
+        ax1.plot(x1, vals, fmt, color=col, lw=1.85, ms=4.7, label=lbl, zorder=4)
+    ax1.set_xticks(x1)
+    ax1.set_xticklabels(s_lbls, fontsize=7.0)
+    ax1.set_ylabel("Slot-matched KL gain G (%)")
+    ax1.set_ylim(18, 74)
+    ax1.set_title("(a) 7.62B Eurus-2-7B-PRIME 6-slot robustness", pad=9)
+    ax1.legend(loc="lower left", frameon=True, facecolor="white", framealpha=0.94, edgecolor="#DDDDDD", fontsize=6.0, handlelength=1.5)
+
+    # (b) 7.62B Long-Context 0 -> 4096 Same-Weight Control
+    style_boxed(ax2, "both")
+    lens = ["0", "1024", "2048", "4096"]
+    x2 = np.arange(len(lens))
+    lc = pA["long_ctx_0_to_4096"]
+    ax2.axhline(0.0, color=DARK, lw=0.8, ls="--", zorder=1)
+    series_b = [
+        ("Alg1_L64_PreQuery",        TEAL,   "-^",  "Alg. 1 L=64 (Pre-Query)"),
+        ("KVPD_L16_Start",           PURPLE, "-D",  "KV-PD L=16 (Start)"),
+        ("CRSP_SameWeight_PreQuery", BLUE,   "-o",  "Direct CRSP (Pre-Query)"),
+        ("CRSP_SameWeight_Start",    RED,    "--o", "Same-weight CRSP (Start)"),
+        ("PR_CSPD_Start",            ORANGE, ":s",  "PR-CSPD (Start)"),
+    ]
+    for key, col, fmt, lbl in series_b:
+        vals = [lc[L][key] for L in lens]
+        ax2.plot(x2, vals, fmt, color=col, lw=1.85, ms=4.8, label=lbl, zorder=4)
+    ax2.annotate("+39.3 pp vs\nPR-CSPD", xy=(3, lc["4096"]["Alg1_L64_PreQuery"]), xytext=(2.58, 56.5), ha="center",
+                 fontsize=6.3, fontweight="bold", color=TEAL,
+                 arrowprops=dict(arrowstyle="->", color=TEAL, lw=0.9),
+                 bbox=dict(boxstyle="round,pad=0.14", fc="#EEF7F6", ec=TEAL, lw=0.55))
+    ax2.annotate("Start fixed:\n-9.8% / -12.3%", xy=(3, lc["4096"]["CRSP_SameWeight_Start"]), xytext=(1.9, -15.5), ha="center",
+                 fontsize=6.2, fontweight="bold", color=RED,
+                 arrowprops=dict(arrowstyle="->", color=RED, lw=0.9))
+    ax2.set_xticks(x2)
+    ax2.set_xticklabels(["0", "1k", "2k", "4k"], fontsize=7.6)
+    ax2.set_xlabel("Preceding context length (tokens)")
+    ax2.set_ylabel("Distributional gain G (%)")
+    ax2.set_ylim(-22, 72)
+    ax2.set_title("(b) 7.62B long-context same-weight control", pad=9)
+    ax2.legend(loc="lower left", frameon=True, facecolor="white", framealpha=0.94, edgecolor="#DDDDDD", fontsize=6.0, handlelength=1.5)
+
+    # (c) Live vLLM 0.34.0 Multi-Tenant Scaling (N in {4, 16, 24, 32}, L_shared = 4096)
+    style_boxed(ax3, "y")
+    ts = pB["tenant_scaling_4096"]
+    ns = ["4", "16", "24", "32"]
+    x3 = np.arange(len(ns))
+    w3 = 0.34
+    ttft_sf = [ts[n]["Start_Fixed_CSPD"]["steady_ttft_mean_ms"]  for n in ns]
+    ttft_sl = [ts[n]["Sliding_Slot_CRSP"]["steady_ttft_mean_ms"] for n in ns]
+    hit_sf  = [ts[n]["Start_Fixed_CSPD"]["steady_hit_rate_pct"]  for n in ns]
+    hit_sl  = [ts[n]["Sliding_Slot_CRSP"]["steady_hit_rate_pct"] for n in ns]
+    tps_sl  = [ts[n]["Sliding_Slot_CRSP"]["batch_output_tok_s"]  for n in ns]
+
+    b_sf = ax3.bar(x3 - w3/2, ttft_sf, w3, color=ORANGE, edgecolor=DARK, lw=0.5, label="Start-Fixed TTFT (ms) ↓", zorder=3)
+    b_sl = ax3.bar(x3 + w3/2, ttft_sl, w3, color=TEAL,   edgecolor=DARK, lw=0.5, label="Sliding CRSP TTFT (ms) ↓", zorder=3)
+    for b, v in zip(b_sf, ttft_sf):
+        ax3.text(b.get_x() + b.get_width()/2, v + 14, f"{v:.0f}", ha="center", va="bottom", fontsize=6.4, fontweight="bold" if v > 500 else "normal", color="#8A3B12")
+    for b, v in zip(b_sl, ttft_sl):
+        ax3.text(b.get_x() + b.get_width()/2, v + 14, f"{v:.0f}", ha="center", va="bottom", fontsize=6.4, fontweight="bold", color=TEAL)
+
+    ax3r = ax3.twinx()
+    l_hsf = ax3r.plot(x3, hit_sf, "--s", color=RED,  lw=1.7, ms=4.8, label="Start-Fixed cache hit (%)", zorder=5)
+    l_hsl = ax3r.plot(x3, hit_sl, "-o",  color=BLUE, lw=1.9, ms=5.0, label="Sliding CRSP cache hit (%)", zorder=5)
+    ax3r.set_ylabel("vLLM APC prefix cache hit rate (%)", color=BLUE)
+    ax3r.tick_params(axis="y", colors=BLUE)
+    ax3r.set_ylim(-6, 138)
+
+    ax3.text(1.50, 960, "N=32: 16.2× faster TTFT | 13.5× throughput (470 vs 35 tok/s) | 0 leaked",
+             ha="center", va="center", fontsize=5.6, fontweight="bold", color=TEAL,
+             bbox=dict(boxstyle="round,pad=0.20", fc="#EEF7F6", ec=TEAL, lw=0.6))
+    ax3.set_xticks(x3)
+    ax3.set_xticklabels([f"N={n}" for n in ns], fontsize=7.6)
+    ax3.set_xlabel("Concurrent distinct tenants (4k shared prefix)")
+    ax3.set_ylabel("Steady-state mean TTFT (ms)")
+    ax3.set_ylim(0, 1080)
+    ax3.set_title("(c) Live vLLM 0.34.0 multi-tenant APC scaling", pad=28)
+    handles3 = [b_sf, b_sl, l_hsf[0], l_hsl[0]]
+    ax3.legend(handles3, [h.get_label() for h in handles3], loc="upper center", bbox_to_anchor=(0.48, 1.115),
+               ncol=2, frameon=False, fontsize=5.8, handlelength=1.4, columnspacing=0.8)
+
+    path = os.path.join(OUT, "pfig16_second_backbone_and_vllm_serving.png")
+    fig.savefig(path)
+    plt.close(fig)
+    print("Saved:", path)
+
+
+# ==============================================================================
+# FIG 17: Hyperparameter Sensitivity Sweeps (rho_max & lambda_null, exp14 Part D)
+# ==============================================================================
+def make_pfig17():
+    d14 = load_res("exp14_results.json")
+    s_rho = d14["partD_sensitivity_rho_max"]
+    s_nul = d14["partD_sensitivity_lambda_null"]
+
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(13.6, 4.15), gridspec_kw={"wspace": 0.34})
+
+    # (a) rho_max sweep (fixed lambda_null = 0.20)
+    style_boxed(ax1, "both")
+    r_keys = ["0.020", "0.035", "0.047", "0.080", "0.160", "unbounded"]
+    r_lbls = ["0.020", "0.035", "0.047\n(def.)", "0.080", "0.160", "None"]
+    xr = np.arange(len(r_keys))
+    ns_r = [s_rho[k]["non_start_mean_g"] for k in r_keys]
+    d_if_r = [s_rho[k]["dual_4k_if_g"] for k in r_keys]
+    d_ma_r = [s_rho[k]["dual_4k_math_g"] for k in r_keys]
+    sir_r = [s_rho[k]["sir"] for k in r_keys]
+
+    ax1.axvspan(0.7, 3.3, color="#EEF7F6", alpha=0.8, zorder=0)
+    l1 = ax1.plot(xr, ns_r,   "-o", color=BLUE,   lw=2.0, ms=5.4, label="6-slot non-start mean G (%)", zorder=5)
+    l2 = ax1.plot(xr, d_if_r, "-s", color=TEAL,   lw=1.7, ms=4.8, label="L=4k dual IF G (%)", zorder=4)
+    l3 = ax1.plot(xr, d_ma_r, "-^", color=ORANGE, lw=1.7, ms=4.8, label="L=4k dual Math G (%)", zorder=4)
+    for i, v in enumerate(ns_r):
+        if i == 2:
+            ax1.text(i, v - 0.85, f"{v:.1f}", ha="center", va="top", fontsize=6.7, color=BLUE, fontweight="bold")
+        else:
+            ax1.text(i, v + 0.65, f"{v:.1f}", ha="center", va="bottom", fontsize=6.7, color=BLUE)
+    ax1.set_xticks(xr)
+    ax1.set_xticklabels(r_lbls, fontsize=7.6)
+    ax1.set_xlabel("Per-vector RMS norm cap, $\\rho_{\\max}$ (fixed $\\lambda_{\\mathrm{null}}=0.20$)")
+    ax1.set_ylabel("Distributional alignment gain, G (%)")
+    ax1.set_ylim(18, 36.5)
+
+    ax1r = ax1.twinx()
+    l4 = ax1r.plot(xr, sir_r, "--D", color=PURPLE, lw=1.6, ms=4.8, label="Signal-to-Interference Ratio (SIR, ×)", zorder=4)
+    ax1r.set_ylabel("Signal-to-Interference Ratio (SIR, ×)", color=PURPLE)
+    ax1r.tick_params(axis="y", colors=PURPLE)
+    ax1r.set_ylim(4.0, 8.2)
+    ax1r.annotate("Peak SIR\n6.77×", xy=(2, sir_r[2]), xytext=(2.85, 7.55), ha="center",
+                  fontsize=6.8, fontweight="bold", color=PURPLE,
+                  arrowprops=dict(arrowstyle="->", color=PURPLE, lw=0.9))
+
+    lines1 = l1 + l2 + l3 + l4
+    ax1.legend(lines1, [l.get_label() for l in lines1], loc="lower left", frameon=True,
+               facecolor="white", framealpha=0.94, edgecolor="#DDDDDD", fontsize=6.6, handlelength=1.6)
+    ax1.set_title("(a) Sensitivity to RMS norm cap $\\rho_{\\max}$", pad=9)
+
+    # (b) lambda_null sweep (fixed rho_max = 0.047)
+    style_boxed(ax2, "both")
+    n_keys = ["0.00", "0.05", "0.20", "0.50", "1.00"]
+    n_lbls = ["0.00", "0.05", "0.20\n(def.)", "0.50", "1.00"]
+    xn = np.arange(len(n_keys))
+    ns_n = [s_nul[k]["non_start_mean_g"] for k in n_keys]
+    d_if_n = [s_nul[k]["dual_4k_if_g"] for k in n_keys]
+    d_ma_n = [s_nul[k]["dual_4k_math_g"] for k in n_keys]
+    sir_n = [s_nul[k]["sir"] for k in n_keys]
+
+    ax2.axvspan(0.7, 3.3, color="#EEF7F6", alpha=0.8, zorder=0)
+    m1 = ax2.plot(xn, ns_n,   "-o", color=BLUE,   lw=2.0, ms=5.4, label="6-slot non-start mean G (%)", zorder=5)
+    m2 = ax2.plot(xn, d_if_n, "-s", color=TEAL,   lw=1.7, ms=4.8, label="L=4k dual IF G (%)", zorder=4)
+    m3 = ax2.plot(xn, d_ma_n, "-^", color=ORANGE, lw=1.7, ms=4.8, label="L=4k dual Math G (%)", zorder=4)
+    for i, v in enumerate(ns_n):
+        if i == 3:
+            ax2.text(i, v - 0.85, f"{v:.1f}", ha="center", va="top", fontsize=6.7, color=BLUE, fontweight="bold")
+        else:
+            ax2.text(i, v + 0.65, f"{v:.1f}", ha="center", va="bottom", fontsize=6.7, color=BLUE, fontweight="bold" if i == 1 else "normal")
+    ax2.set_xticks(xn)
+    ax2.set_xticklabels(n_lbls, fontsize=7.6)
+    ax2.set_xlabel("Non-target preservation weight, $\\lambda_{\\mathrm{null}}$ (fixed $\\rho_{\\max}=0.047$)")
+    ax2.set_ylabel("Distributional alignment gain, G (%)")
+    ax2.set_ylim(18, 36.5)
+
+    ax2r = ax2.twinx()
+    m4 = ax2r.plot(xn, sir_n, "--D", color=PURPLE, lw=1.6, ms=4.8, label="Signal-to-Interference Ratio (SIR, ×)", zorder=4)
+    ax2r.set_ylabel("Signal-to-Interference Ratio (SIR, ×)", color=PURPLE)
+    ax2r.tick_params(axis="y", colors=PURPLE)
+    ax2r.set_ylim(4.0, 8.2)
+    ax2r.annotate("Peak SIR 6.90×\n(Math KL 0.0215)", xy=(3, sir_n[3]), xytext=(2.15, 7.6), ha="center",
+                  fontsize=6.6, fontweight="bold", color=PURPLE,
+                  arrowprops=dict(arrowstyle="->", color=PURPLE, lw=0.9))
+    ax2r.annotate("Over-constrained\n(SIR 4.62×)", xy=(4, sir_n[4]), xytext=(3.15, 4.45), ha="center",
+                  fontsize=6.4, fontweight="bold", color=RED,
+                  arrowprops=dict(arrowstyle="->", color=RED, lw=0.9),
+                  bbox=dict(boxstyle="round,pad=0.14", fc="#FDF2F2", ec=RED, lw=0.5))
+
+    lines2 = m1 + m2 + m3 + m4
+    ax2.legend(lines2, [l.get_label() for l in lines2], loc="lower left", frameon=True,
+               facecolor="white", framealpha=0.94, edgecolor="#DDDDDD", fontsize=6.6, handlelength=1.6)
+    ax2.set_title("(b) Sensitivity to non-target weight $\\lambda_{\\mathrm{null}}$", pad=9)
+
+    path = os.path.join(OUT, "pfig17_hyperparam_sensitivity.png")
     fig.savefig(path)
     plt.close(fig)
     print("Saved:", path)
@@ -1656,4 +1927,6 @@ if __name__ == "__main__":
     make_pfig13()
     make_pfig14()
     make_pfig15()
-    print("All 15 paper-style figures generated successfully.")
+    make_pfig16()
+    make_pfig17()
+    print("All 17 paper-style figures generated successfully.")

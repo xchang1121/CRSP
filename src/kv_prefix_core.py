@@ -191,6 +191,42 @@ def forward_with_kv_prefix(
     )
 
 
+def forward_backbone_with_kv_prefix(
+    model,
+    input_ids: torch.Tensor,          # [B, T]
+    seq_attn_mask: torch.Tensor,      # [B, T] (1 for real, 0 for pad)
+    kv_list: List[torch.Tensor],      # list of [num_layers, 2, L_kv_i, H_kv, D_h]
+    distractor_kv: Optional[torch.Tensor] = None,
+    post_distractor_kv: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """
+    Run ONLY the frozen Transformer backbone (model.model, skipping full-sequence lm_head)
+    with a differentiable KV prefix cache, explicit 4D additive causal mask [B, 1, T, L_kv + T],
+    and explicit cache_position = [L_kv, ..., L_kv + T - 1].
+    Returns last_hidden_state [B, T, hidden_size] with exact numerical parity to forward_with_kv_prefix().
+    """
+    B, T = input_ids.shape
+    device = input_ids.device
+    dtype = next(model.parameters()).dtype
+    cache = make_readonly_kv_cache(kv_list, B, device, dtype, distractor_kv, post_distractor_kv)
+    L_kv = cache.get_seq_length()
+    min_val = torch.finfo(dtype).min
+    causal = torch.triu(torch.full((T, T), min_val, dtype=dtype, device=device), diagonal=1)
+    prefix_zeros = torch.zeros((T, L_kv), dtype=dtype, device=device)
+    mask_4d = torch.cat([prefix_zeros, causal], dim=1).unsqueeze(0).unsqueeze(0).expand(B, 1, T, L_kv + T).clone()
+    pad_cols = (seq_attn_mask == 0)
+    if pad_cols.any():
+        mask_4d[:, :, :, L_kv:].masked_fill_(pad_cols[:, None, None, :], min_val)
+    cache_pos = torch.arange(L_kv, L_kv + T, dtype=torch.long, device=device)
+    return model.model(
+        input_ids=input_ids,
+        attention_mask=mask_4d,
+        past_key_values=cache,
+        cache_position=cache_pos,
+        use_cache=True,
+    ).last_hidden_state
+
+
 @torch.no_grad()
 def batch_generate_with_kv_prefixes(
     model,
