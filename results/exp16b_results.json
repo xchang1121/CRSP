@@ -1,0 +1,193 @@
+{
+  "meta": {
+    "gpu": "Tesla T4",
+    "vram_gb": 15.6,
+    "dtype": "torch.float16"
+  },
+  "part1_qd_knn_qwen3_4b": {
+    "helios_0_to_4096": {
+      "0": {
+        "acc": 50.0,
+        "n_ok": 6,
+        "n_total": 12,
+        "tau_step0": 0.4046,
+        "episode_trigger_rate_pct": 100.0,
+        "mean_step0_sim": 0.9004,
+        "ms_per_query": 1517.7
+      },
+      "1024": {
+        "acc": 50.0,
+        "n_ok": 6,
+        "n_total": 12,
+        "tau_step0": 0.4046,
+        "episode_trigger_rate_pct": 100.0,
+        "mean_step0_sim": 0.9004,
+        "ms_per_query": 2101.8
+      },
+      "2048": {
+        "acc": 50.0,
+        "n_ok": 6,
+        "n_total": 12,
+        "tau_step0": 0.4046,
+        "episode_trigger_rate_pct": 100.0,
+        "mean_step0_sim": 0.9004,
+        "ms_per_query": 2697.2
+      },
+      "4096": {
+        "acc": 50.0,
+        "n_ok": 6,
+        "n_total": 12,
+        "tau_step0": 0.4046,
+        "episode_trigger_rate_pct": 100.0,
+        "mean_step0_sim": 0.9004,
+        "ms_per_query": 4196.7
+      }
+    },
+    "five_domains_and_ood": {
+      "Global_5Domain_QD_kNN_NoRouter": {
+        "domains": {
+          "A_heliospay": 50.0,
+          "B_nvx418": 40.0,
+          "C_lithox9": 60.0,
+          "D_gridops": 30.0,
+          "E_customs": 60.0
+        },
+        "mean_facts": 48.0,
+        "ood": 83.33,
+        "ood_episode_trigger_pct": 8.3,
+        "tau_step0": 0.5096,
+        "text_tokens": 0,
+        "virtual_tokens": 0,
+        "ms_per_query": 1692.3
+      },
+      "AutoRouted_Domain_QD_kNN": {
+        "domains": {
+          "A_heliospay": 50.0,
+          "B_nvx418": 40.0,
+          "C_lithox9": 50.0,
+          "D_gridops": 60.0,
+          "E_customs": 70.0
+        },
+        "mean_facts": 54.0,
+        "ood": 87.5,
+        "ood_episode_trigger_pct": 4.2,
+        "tau_step0": 0.4046,
+        "text_tokens": 0,
+        "virtual_tokens": 0,
+        "ms_per_query": 1903.7
+      }
+    },
+    "v42_to_v50_instant": {
+      "build_sec": 3.22,
+      "mem_kb": 2596.1,
+      "grad_steps": 0,
+      "L0_v50_facts": 50.0,
+      "L0_stale_v42_pct": 0.0,
+      "L4096_v50_facts": 50.0,
+      "L4096_stale_v42_pct": 0.0
+    },
+    "gate_meta": {
+      "null_p50": 0.1502,
+      "null_p95": 0.3546,
+      "null_max": 0.4235,
+      "tau_step0": 0.4046
+    },
+    "build_meta": {
+      "num_entries": 805,
+      "num_step0_entries": 84,
+      "mem_kb": 4034.4,
+      "build_sec": 5.07
+    }
+  },
+  "part2_unified_rules_plus_facts_qwen3_4b": {
+    "rules_crsp_meta": {
+      "num_vectors": 64,
+      "num_updates": 55,
+      "final_dist": 0.872,
+      "final_rms": 0.065,
+      "train_sec": 676.0
+    },
+    "unified_crsp_plus_atomic_0_to_4096": {
+      "0": {
+        "rules_acc": 0.0,
+        "facts_acc": 100.0,
+        "overall_acc": 33.33,
+        "injected_text_tokens": 27.2,
+        "injected_virtual_tokens": 64
+      },
+      "1024": {
+        "rules_acc": 0.0,
+        "facts_acc": 100.0,
+        "overall_acc": 33.33,
+        "injected_text_tokens": 27.2,
+        "injected_virtual_tokens": 64
+      },
+      "2048": {
+        "rules_acc": 0.0,
+        "facts_acc": 100.0,
+        "overall_acc": 33.33,
+        "injected_text_tokens": 27.2,
+        "injected_virtual_tokens": 64
+      },
+      "4096": {
+        "rules_acc": 0.0,
+        "facts_acc": 100.0,
+        "overall_acc": 33.33,
+        "injected_text_tokens": 27.2,
+        "injected_virtual_tokens": 64
+      }
+    },
+    "prequery_atomic_aware_kvpd_L0": {
+      "num_kv_tokens": 16,
+      "num_updates": 80,
+      "train_sec": 370.3,
+      "rules_acc": 54.17,
+      "facts_acc": 83.33,
+      "overall_acc": 63.89,
+      "ood_acc": 87.5,
+      "injected_text_tokens": 27.2,
+      "injected_kv_tokens": 16
+    },
+    "unified_crsp_plus_atomic_ood24": 91.67
+  },
+  "part3_qd_knn_cross_arch_qwen25_3b": {
+    "model_id": "Qwen/Qwen2.5-3B-Instruct",
+    "build_meta": {
+      "num_entries": 733,
+      "num_step0_entries": 75,
+      "mem_kb": 2940.6,
+      "build_sec": 3.47
+    },
+    "gate_meta": {
+      "null_p50": 0.0616,
+      "null_p95": 0.2443,
+      "null_max": 0.2476,
+      "tau_step0": 0.38
+    },
+    "helios": {
+      "0": {
+        "acc": 50.0,
+        "n_ok": 6,
+        "n_total": 12,
+        "tau_step0": 0.38,
+        "episode_trigger_rate_pct": 100.0,
+        "mean_step0_sim": 0.924,
+        "ms_per_query": 691.2
+      },
+      "4096": {
+        "acc": 50.0,
+        "n_ok": 6,
+        "n_total": 12,
+        "tau_step0": 0.38,
+        "episode_trigger_rate_pct": 100.0,
+        "mean_step0_sim": 0.924,
+        "ms_per_query": 2357.1
+      }
+    },
+    "ood24": {
+      "acc": 95.83,
+      "episode_trigger_rate_pct": 0.0
+    }
+  },
+  "total_elapsed_sec": 2657.3
+}
