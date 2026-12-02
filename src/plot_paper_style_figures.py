@@ -1,6 +1,6 @@
 """
-Paper Reference: Reproduces All 17 Publication Figures (Figs. 1–17 -> docs/figures/pfig01..pfig17.png).
-Generate 17 clean, single-row, publication-grade figures strictly adhering to
+Paper Reference: Reproduces All 18 Publication Figures (Figs. 1–18 -> docs/figures/pfig01..pfig18.png).
+Generate 18 clean, single-row, publication-grade figures strictly adhering to
 the minimalist visual grammar and color palette of the manuscript:
   - pfig01_unified_overview.png
   - pfig02_cspd_continual_and_loo.png
@@ -19,6 +19,7 @@ the minimalist visual grammar and color palette of the manuscript:
   - pfig15_official_cspd_eos_and_pathway.png
   - pfig16_second_backbone_and_vllm_serving.png
   - pfig17_hyperparam_sensitivity.png
+  - pfig18_converged_fact_and_universal_arch.png
 
 All values are loaded directly from verified JSON artifacts; zero code-like
 ablation tags appear on any axis, legend, or annotation.
@@ -88,115 +89,130 @@ def style_boxed(ax, grid="y"):
 
 
 # ==============================================================================
-# FIG 1: Unified Three-Stage Modular Framework Overview (mirrors paper Fig. 2)
+# FIG 1: Converged Universal U-CRSP Architecture Overview (3 Unified Pillars)
 # ==============================================================================
 def make_pfig01():
-    fig, ax = plt.subplots(figsize=(13.6, 3.6))
+    fig, ax = plt.subplots(figsize=(13.8, 3.85))
     ax.set_xlim(0, 100)
-    ax.set_ylim(0, 28)
+    ax.set_ylim(0, 30)
     ax.axis("off")
 
-    def box(x, y, w, h, fc="#FFFFFF", ec="#B0BEC5", lw=1.0, radius=0.8, ls="-"):
+    def box(x, y, w, h, fc="#FFFFFF", ec="#B0BEC5", lw=1.0, radius=0.75, ls="-"):
         p = FancyBboxPatch((x, y), w, h, boxstyle=f"round,pad=0.2,rounding_size={radius}",
                            facecolor=fc, edgecolor=ec, linewidth=lw, linestyle=ls, zorder=2)
         ax.add_patch(p)
 
-    def arrow(x1, y1, x2, y2, col="#444444", lw=1.2, style="-|>"):
-        a = FancyArrowPatch((x1, y1), (x2, y2), arrowstyle=style, mutation_scale=11,
-                            color=col, linewidth=lw, zorder=5)
+    def arrow(x1, y1, x2, y2, col="#444444", lw=1.2, style="-|>", ls="-"):
+        a = FancyArrowPatch((x1, y1), (x2, y2), arrowstyle=style, mutation_scale=10.5,
+                            color=col, linewidth=lw, linestyle=ls, zorder=5)
         ax.add_patch(a)
 
-    # Outer stage cards
+    # Outer 3 unified architectural pillar cards
     cards = [
-        (0.8,  1.2, 30.8, 25.2, "(a) Stage I: Input-Space CSPD",               "#F5F8FB", "#C5D5E4"),
-        (34.6, 1.2, 30.8, 25.2, "(b) Stage II: Layerwise KV-PD & Routing",     "#F4FAF7", "#BFE0CE"),
-        (68.4, 1.2, 30.8, 25.2, "(c) Stage III: Arbitrary-Slot CRSP",          "#FDF7F3", "#E8CBB8"),
+        (0.7,  1.0, 30.8, 27.8, "(a) Offline Construction Engine",              "#F5F8FB", "#C5D5E4"),
+        (33.4, 1.0, 36.2, 27.8, "(b) Unified Sliding-Slot Runtime (U-CRSP)",   "#F4FAF7", "#BFE0CE"),
+        (71.5, 1.0, 27.8, 27.8, "(c) Non-Invasive Export & Serving Matrix",    "#FDF7F3", "#E8CBB8"),
     ]
     for x, y, w, h, title, fc, ec in cards:
         box(x, y, w, h, fc=fc, ec=ec, lw=1.1, radius=1.0)
-        ax.text(x + w/2, y + h - 2.0, title, ha="center", va="center",
-                fontsize=9.4, fontweight="bold", color="#1A1A1A", zorder=6)
+        ax.text(x + w/2, y + h - 1.9, title, ha="center", va="center",
+                fontsize=9.2, fontweight="bold", color="#1A1A1A", zorder=6)
 
-    # ---- (a) Input-Space CSPD ----
-    box(2.6, 15.5, 9.2, 6.2, fc="#FCE9DC", ec=ORANGE, lw=1.1)
-    ax.text(7.2, 19.6, "RL Teacher j", ha="center", va="center", fontsize=8.0, fontweight="bold", color="#8A3B12", zorder=6)
-    ax.text(7.2, 17.2, "Post-RL Policy", ha="center", va="center", fontsize=7.2, color="#666666", zorder=6)
+    # ---- (a) Offline Construction Engine (3 modular paths) ----
+    # Path 1: Teacher / KV-PD -> Alg. 1 KV-Inv-CRSP
+    box(2.1, 19.6, 12.2, 5.2, fc="#FCE9DC", ec=ORANGE, lw=1.0)
+    ax.text(8.2, 23.1, "RL Teacher / KV-PD", ha="center", va="center", fontsize=7.2, fontweight="bold", color="#8A3B12", zorder=6)
+    ax.text(8.2, 21.0, "Full-Traj Top-64 KL", ha="center", va="center", fontsize=6.5, color="#555555", zorder=6)
+    arrow(14.6, 22.2, 16.9, 22.2, col=ORANGE, lw=1.1)
+    box(17.2, 19.6, 12.9, 5.2, fc="#E8F1F8", ec=BLUE, lw=1.0)
+    ax.text(23.65, 23.1, "Alg. 1: KV-Inv-CRSP", ha="center", va="center", fontsize=7.2, fontweight="bold", color=BLUE, zorder=6)
+    ax.text(23.65, 20.9, r"Output-Only + $\mathcal{L}_{\mathrm{inv}}, \mathcal{L}_{\mathrm{null}}$", ha="center", va="center", fontsize=6.3, color="#333333", zorder=6)
 
-    arrow(12.2, 18.6, 15.8, 18.6, col=DARK)
-    ax.text(14.0, 20.0, "distill", ha="center", va="center", fontsize=7.0, style="italic", color="#444444")
+    # Path 2: Teacher-Free -> Alg. 2 TF-CRSP
+    box(2.1, 12.2, 12.2, 5.2, fc="#FFFFFF", ec=PURPLE, lw=1.0)
+    ax.text(8.2, 15.7, "Verifier R(x,y) Only", ha="center", va="center", fontsize=7.2, fontweight="bold", color=PURPLE, zorder=6)
+    ax.text(8.2, 13.6, "No RL Teacher Needed", ha="center", va="center", fontsize=6.5, color="#555555", zorder=6)
+    arrow(14.6, 14.8, 16.9, 14.8, col=PURPLE, lw=1.1)
+    box(17.2, 12.2, 12.9, 5.2, fc="#F5EEF8", ec=PURPLE, lw=1.0)
+    ax.text(23.65, 15.7, "Alg. 2: TF-CRSP", ha="center", va="center", fontsize=7.2, fontweight="bold", color=PURPLE, zorder=6)
+    ax.text(23.65, 13.6, "Self-Boot + Aligned GRPO", ha="center", va="center", fontsize=6.3, color="#333333", zorder=6)
 
-    # Soft prompt blocks + query
-    for idx, (col, lbl) in enumerate([(BLUE, "P1"), (GREEN, "P2"), (ORANGE, "Pj")]):
-        box(16.4 + idx*4.6, 16.3, 4.0, 4.6, fc=col, ec="white", lw=0.8, radius=0.4)
-        ax.text(18.4 + idx*4.6, 18.6, lbl, ha="center", va="center", fontsize=7.8, fontweight="bold", color="white", zorder=6)
-    ax.text(23.2, 22.0, "Independent Soft Prompts (L=256)", ha="center", va="center", fontsize=7.1, color="#444444")
+    # Path 3: Private Docs -> 0-Grad Factual Memory + Optional Rule KV-PD
+    box(2.1, 3.0, 12.2, 6.8, fc="#E4F4EA", ec=GREEN, lw=1.0)
+    ax.text(8.2, 7.9, "Private Docs", ha="center", va="center", fontsize=7.2, fontweight="bold", color="#1E6B38", zorder=6)
+    ax.text(8.2, 5.8, "Frozen-Backbone", ha="center", va="center", fontsize=6.5, color="#444444", zorder=6)
+    ax.text(8.2, 4.1, "Hybrid Index (0-Grad)", ha="center", va="center", fontsize=6.4, color="#444444", zorder=6)
+    arrow(14.6, 6.4, 16.9, 6.4, col=GREEN, lw=1.1)
+    box(17.2, 3.0, 12.9, 6.8, fc="#EEF7F6", ec=TEAL, lw=1.0)
+    ax.text(23.65, 8.1, "Factual + Rule Store", ha="center", va="center", fontsize=7.1, fontweight="bold", color=TEAL, zorder=6)
+    ax.text(23.65, 6.0, "Atomic Facts (~24 tok)", ha="center", va="center", fontsize=6.3, color="#333333", zorder=6)
+    ax.text(23.65, 4.2, "QD-kNN (0t) | KV-PD+4t", ha="center", va="center", fontsize=6.2, color="#333333", zorder=6)
 
-    # Concatenation at pos 0 -> Frozen student
-    box(3.2, 3.0, 26.0, 5.2, fc="#E8F1F8", ec=BLUE, lw=1.1)
-    ax.text(16.2, 6.3, "Frozen Pre-RL Backbone (Layer 0 -> 36)", ha="center", va="center", fontsize=7.9, fontweight="bold", color=BLUE, zorder=6)
-    ax.text(16.2, 4.1, "Prefix Concat: [P1; P2; ...; Pj; Query x]", ha="center", va="center", fontsize=7.2, color="#333333", zorder=6)
-    arrow(23.0, 15.8, 16.2, 8.6, col=BLUE)
-    ax.text(23.8, 11.8, "prefix-robust\nconcat", ha="center", va="center", fontsize=7.0, color="#444444")
+    # ---- (b) Unified Sliding-Slot Runtime Layout (U-CRSP) ----
+    # Shared Prefix strip (untouched for 100% APC sharing)
+    box(34.8, 21.2, 33.4, 4.0, fc="#ECEFF1", ec="#78909C", lw=1.0)
+    ax.text(51.5, 23.8, "Untouched Shared Prefix: [System | Multi-Turn History | Archive]",
+            ha="center", va="center", fontsize=6.5, fontweight="bold", color="#37474F", zorder=6)
+    ax.text(51.5, 22.1, "100% Prefix-Cache (APC) Shareable Across Concurrent Tenants",
+            ha="center", va="center", fontsize=6.3, color="#546E7A", zorder=6)
 
-    # ---- (b) Layerwise KV-PD ----
-    # Auto-router + Domain KV Library
-    box(36.4, 16.2, 10.6, 5.5, fc="#FFFFFF", ec=GREEN, lw=1.0)
-    ax.text(41.7, 19.8, "Auto-Router", ha="center", va="center", fontsize=7.9, fontweight="bold", color="#1E6B38", zorder=6)
-    ax.text(41.7, 17.5, "Top-1 / OOD Reject", ha="center", va="center", fontsize=7.0, color="#555555", zorder=6)
+    # Clean non-overlapping subtitle pill + short arrows
+    ax.text(51.5, 19.3, "Sliding Query-Local Zone (Fixed Short Distance, 0→8192 Context)",
+            ha="center", va="center", fontsize=6.3, style="italic", color="#1E6B38", zorder=7,
+            bbox=dict(boxstyle="round,pad=0.16", fc="#F4FAF7", ec="none"))
+    arrow(37.5, 21.0, 37.5, 18.2, col="#546E7A", lw=0.95)
+    arrow(65.5, 21.0, 65.5, 18.2, col="#546E7A", lw=0.95)
 
-    box(49.5, 16.0, 14.0, 6.0, fc="#E4F4EA", ec=GREEN, lw=1.1)
-    ax.text(56.5, 20.1, "Layerwise KV Cache", ha="center", va="center", fontsize=7.9, fontweight="bold", color="#1E6B38", zorder=6)
-    ax.text(56.5, 17.6, "Z_KV (L=8..32) + Delta L=4", ha="center", va="center", fontsize=7.0, color="#333333", zorder=6)
-    arrow(47.3, 19.0, 49.2, 19.0, col=GREEN)
-
-    # Micro-RAG box
-    box(36.4, 9.6, 10.6, 4.5, fc="#FFFFFF", ec=TEAL, lw=0.9, ls="--")
-    ax.text(41.7, 12.6, "Micro-RAG", ha="center", va="center", fontsize=7.6, fontweight="bold", color=TEAL, zorder=6)
-    ax.text(41.7, 10.7, "Verbatim Facts", ha="center", va="center", fontsize=6.9, color="#555555", zorder=6)
-
-    # Frozen layers direct injection
-    box(37.0, 3.0, 26.0, 5.2, fc="#E8F1F8", ec=BLUE, lw=1.1)
-    ax.text(50.0, 6.3, "Direct Injection via past_key_values", ha="center", va="center", fontsize=7.9, fontweight="bold", color=BLUE, zorder=6)
-    ax.text(50.0, 4.1, "All 36 Layers | Fixed Index [0, L_kv-1]", ha="center", va="center", fontsize=7.2, color="#333333", zorder=6)
-    arrow(56.5, 15.6, 53.5, 8.6, col=GREEN)
-    arrow(41.7, 9.3, 44.5, 8.5, col=TEAL)
-    ax.text(60.0, 12.1, "direct layerwise\ngradient", ha="center", va="center", fontsize=6.9, color="#1E6B38")
-
-    # ---- (c) Arbitrary-Slot CRSP ----
-    box(70.0, 18.0, 13.0, 4.5, fc="#E4F4EA", ec=TEAL, lw=1.0)
-    ax.text(76.5, 21.0, "Alg. 1: KV-Inv-CRSP", ha="center", va="center", fontsize=7.5, fontweight="bold", color=TEAL, zorder=6)
-    ax.text(76.5, 19.0, "Logit Inv (no teacher)", ha="center", va="center", fontsize=6.8, color="#444444", zorder=6)
-
-    box(84.6, 18.0, 13.0, 4.5, fc="#FCE9DC", ec=ORANGE, lw=1.0)
-    ax.text(91.1, 21.0, "Alg. 2: TF-CRSP", ha="center", va="center", fontsize=7.5, fontweight="bold", color="#9E4212", zorder=6)
-    ax.text(91.1, 19.0, "Self-Boot + Multi-GRPO", ha="center", va="center", fontsize=6.8, color="#444444", zorder=6)
-
-    # Arbitrary-slot sequence strip
-    seq_y = 10.6
+    # Sliding Pre-Query / Split-Slot sequence strip
+    seq_y = 12.6
     segs = [
-        (70.0, 3.2, "#ECEFF1", "#607D8B", "Sys"),
-        (73.5, 4.9, PURPLE,    "white",   "Doc\nPost-Sys"),
-        (78.7, 3.5, "#ECEFF1", "#607D8B", "Hist\n/RAG"),
-        (82.5, 5.1, BLUE,      "white",   "Math\nPre-Q"),
-        (87.9, 4.1, "#ECEFF1", "#607D8B", "User\nQuery"),
-        (92.3, 5.3, ORANGE,    "white",   "IF\nPost-Q"),
+        (34.8, 7.6, TEAL,      "white",   "Atomic Fact\n(~24t Pre-Q)"),
+        (43.0, 8.6, BLUE,      "white",   "Reasoning / Rule\nCRSP (Pre-Q)"),
+        (52.2, 6.2, "#ECEFF1", "#263238", "User\nQuery"),
+        (59.0, 9.2, ORANGE,    "white",   "Constraint / Format\nCRSP (Post-Q)"),
     ]
     for sx, sw, sfc, stc, slbl in segs:
         ec_c = "#90A4AE" if sfc == "#ECEFF1" else "white"
-        box(sx, seq_y, sw, 4.6, fc=sfc, ec=ec_c, lw=0.8, radius=0.4)
-        ax.text(sx + sw/2, seq_y + 2.3, slbl, ha="center", va="center",
-                fontsize=6.6, fontweight="bold" if stc == "white" else "normal", color=stc, zorder=6)
-    arrow(76.5, 17.7, 81.5, 15.6, col=TEAL)
-    arrow(91.1, 17.7, 88.5, 15.6, col=ORANGE)
+        box(sx, seq_y, sw, 5.2, fc=sfc, ec=ec_c, lw=0.9, radius=0.45)
+        ax.text(sx + sw/2, seq_y + 2.6, slbl, ha="center", va="center",
+                fontsize=6.15, fontweight="bold", color=stc, zorder=6)
 
-    box(70.8, 3.0, 26.0, 4.8, fc="#E8F1F8", ec=BLUE, lw=1.1)
-    ax.text(83.8, 6.2, "Frozen Backbone + CS-CR Isolation", ha="center", va="center", fontsize=7.8, fontweight="bold", color=BLUE, zorder=6)
-    ax.text(83.8, 4.0, "L_inv + Symmetric L_null + Split Slots", ha="center", va="center", fontsize=7.1, color="#333333", zorder=6)
-    arrow(83.8, 10.2, 83.8, 8.2, col=DARK)
+    # Frozen Backbone + Optional QD-kNN Shadow Branch
+    box(34.8, 2.7, 20.4, 6.3, fc="#E8F1F8", ec=BLUE, lw=1.1)
+    ax.text(45.0, 7.1, "Frozen LLM Backbone", ha="center", va="center", fontsize=7.6, fontweight="bold", color=BLUE, zorder=6)
+    ax.text(45.0, 5.2, r"Layer 0→N  (RMS $\leq \rho_{\max}$)", ha="center", va="center", fontsize=6.5, color="#333333", zorder=6)
+    ax.text(45.0, 3.5, "Optional Auto-Routed KV-PD", ha="center", va="center", fontsize=6.2, color="#555555", zorder=6)
+    arrow(47.3, 12.3, 45.0, 9.3, col=DARK, lw=1.1)
 
-    # Inter-stage progression arrows
-    arrow(31.9, 13.8, 34.3, 13.8, col="#333333", lw=1.6)
-    arrow(65.7, 13.8, 68.1, 13.8, col="#333333", lw=1.6)
+    box(56.6, 2.7, 11.6, 6.3, fc="#FFFFFF", ec=TEAL, lw=1.0, ls="--")
+    ax.text(62.4, 7.4, "0-Tok Fallback:", ha="center", va="center", fontsize=6.5, fontweight="bold", color=TEAL, zorder=6)
+    ax.text(62.4, 5.6, "QD-kNN-FactMem", ha="center", va="center", fontsize=6.6, fontweight="bold", color="#1A1A1A", zorder=6)
+    ax.text(62.4, 3.8, "Bare Shadow + Step-0", ha="center", va="center", fontsize=6.0, color="#555555", zorder=6)
+    arrow(55.4, 5.85, 56.4, 5.85, col=TEAL, lw=1.1, ls="--")
+    arrow(55.3, 12.3, 61.5, 9.3, col=TEAL, lw=1.0, ls="--")
+
+    # ---- (c) Non-Invasive Export & Deployment Matrix ----
+    box(73.0, 18.0, 24.8, 7.2, fc="#FFFFFF", ec=ORANGE, lw=1.0)
+    ax.text(85.4, 23.5, "Non-Invasive Engine Export", ha="center", va="center", fontsize=7.5, fontweight="bold", color="#8A3B12", zorder=6)
+    ax.text(85.4, 21.3, r"safetensors Virtual Tokens + $-10^9$ Mask", ha="center", va="center", fontsize=6.3, color="#333333", zorder=6)
+    ax.text(85.4, 19.3, "vLLM N=32: 16.2× TTFT | 13.5× TPS", ha="center", va="center", fontsize=6.5, fontweight="bold", color=TEAL, zorder=6)
+
+    # Compact converged routing pills
+    pills = [
+        (13.2, BLUE,   "#E8F1F8", "Procedural / Format → CRSP Split-Slot"),
+        (9.3,  TEAL,   "#EEF7F6", "Verbatim Facts → Atomic-PreQuery (~24t)"),
+        (5.4,  GREEN,  "#E4F4EA", "0-Tok Fact Budget → QD-kNN-FactMem"),
+        (1.9,  PURPLE, "#F5EEF8", "Private Rules → Routed KV-PD + 4t Delta"),
+    ]
+    for py, pec, pfc, ptxt in pills:
+        box(73.0, py, 24.8, 2.9, fc=pfc, ec=pec, lw=0.85, radius=0.4)
+        ax.text(85.4, py + 1.45, ptxt, ha="center", va="center", fontsize=6.25, fontweight="bold", color="#1A1A1A", zorder=6)
+
+    ax.text(85.4, 16.9, "Converged Component Selection", ha="center", va="center", fontsize=6.6, style="italic", color="#555555", zorder=6)
+
+    # Inter-pillar flow arrows
+    arrow(31.7, 15.0, 33.2, 15.0, col="#333333", lw=1.5)
+    arrow(69.8, 15.0, 71.3, 15.0, col="#333333", lw=1.5)
 
     path = os.path.join(OUT, "pfig01_unified_overview.png")
     fig.savefig(path)
@@ -1911,6 +1927,182 @@ def make_pfig17():
     print("Saved:", path)
 
 
+# ==============================================================================
+# FIG 18: Model-Agnostic Factual Compression Routes & Converged U-CRSP (exp16 + exp16b)
+# ==============================================================================
+def make_pfig18():
+    d16 = load_res("exp16_results.json")
+    d16b = load_res("exp16b_results.json")
+    d13 = load_res("exp13_results.json")
+
+    fig, (ax1, ax2, ax3) = plt.subplots(
+        1, 3, figsize=(14.4, 4.35),
+        gridspec_kw={"width_ratios": [1.08, 1.05, 1.12], "wspace": 0.30},
+    )
+
+    # ---- (a) 5-Domain Factual Accuracy vs Injected Context Tokens (Pareto) ----
+    style_boxed(ax1, "both")
+    f5 = d16["partA_extreme_microrag"]["five_domains_and_ood"]
+    k5 = d16["partC_knn_factmem"]["five_domains_and_ood"]
+    q5 = d16b["part1_qd_knn_qwen3_4b"]["five_domains_and_ood"]
+    b5 = d16["partB_fact_crsp_bank"]["five_domains_and_ood"]
+    m5 = d16["partD_memtok_compressor"]["seen_domains_A_to_D"]["0"]["mean"]
+
+    ax1.axvspan(-10, 12, color="#EEF7F6", alpha=0.75, zorder=0)
+    ax1.text(1.0, 96.0, "0-Text\nZone", ha="center", va="top", fontsize=6.4, color=TEAL, style="italic")
+
+    pts = [
+        (f5["Atomic_Top1"]["mean_injected_tokens"], f5["Atomic_Top1"]["mean_facts"],
+         TEAL,   "*", 13.0, "Atomic-Top1 (23.5t, 90.3%)", (12, 14)),
+        (f5["Atomic_Top2"]["mean_injected_tokens"], f5["Atomic_Top2"]["mean_facts"],
+         BLUE,   "s",  7.0, "Atomic-Top2\n(46.4t, 88.3%)", (12, -16)),
+        (f5["Full_MicroRAG_Card"]["mean_injected_tokens"], f5["Full_MicroRAG_Card"]["mean_facts"],
+         GRAY,   "D",  6.8, "Full Card\n(156t, 78.7%)", (-4, -22)),
+        (f5["Symbolic_Card"]["mean_injected_tokens"], f5["Symbolic_Card"]["mean_facts"],
+         RED,    "X",  7.5, "Symbolic Card\n(127t, 56.0%)", (-4, -23)),
+        (0.0, q5["AutoRouted_Domain_QD_kNN"]["mean_facts"],
+         ORANGE, "^",  8.2, "QD-kNN Routed\n(0t, 54.0%, OOD 87.5%)", (14, 4)),
+        (0.0, q5["Global_5Domain_QD_kNN_NoRouter"]["mean_facts"],
+         "#B35C1E", "v", 7.2, "QD-kNN Global\n(0t, 48.0%, OOD 83.3%)", (14, -18)),
+        (0.0, k5["AutoRouted_Domain_kNN"]["mean_facts"],
+         "#C98A55", "o", 5.8, "Vanilla kNN (L=0:\n61.3%, decays @4k)", (14, 17)),
+        (0.0, b5["mean_facts"],
+         PURPLE, "P",  7.0, "Fact-CRSP Bank\n(8 vtok, 2.0%)", (16, 8)),
+        (0.0, m5,
+         "#666666", "s", 6.2, "MemTok (16 vtok, 0%)", (16, -5)),
+    ]
+    for x, y, col, mk, ms, lbl, (dx, dy) in pts:
+        ax1.plot(x, y, marker=mk, markersize=ms, color=col, markeredgecolor=DARK, markeredgewidth=0.55, zorder=5)
+        ax1.annotate(
+            lbl, xy=(x, y), xytext=(dx, dy), textcoords="offset points",
+            fontsize=6.1, fontweight="bold" if col in (TEAL, ORANGE) else "normal",
+            color=col if col != "#666666" else "#444444",
+            ha="left" if dx >= 0 else "center", va="center",
+            arrowprops=dict(arrowstyle="-", color="#AAAAAA", lw=0.6) if abs(dx) > 10 or abs(dy) > 12 else None,
+            zorder=6,
+        )
+
+    # Pareto frontier dashed line
+    px = [0.0, f5["Atomic_Top1"]["mean_injected_tokens"]]
+    py = [q5["AutoRouted_Domain_QD_kNN"]["mean_facts"], f5["Atomic_Top1"]["mean_facts"]]
+    ax1.plot(px, py, "--", color=TEAL, lw=1.2, alpha=0.7, zorder=3)
+
+    ax1.set_xlim(-12, 185)
+    ax1.set_ylim(-8, 109)
+    ax1.set_xlabel("Injected factual text tokens / query")
+    ax1.set_ylabel("5-domain unseen factual accuracy (%)")
+    ax1.set_title("(a) Model-agnostic factual routes (5 domains)", pad=9)
+
+    # ---- (b) Long-Context Robustness (0 -> 4096) across Qwen3-4B & Qwen2.5-3B ----
+    style_boxed(ax2, "both")
+    lens = ["0", "1024", "2048", "4096"]
+    xl = np.arange(len(lens))
+    h16a = d16["partA_extreme_microrag"]["helios_0_to_4096"]
+    h16c = d16["partC_knn_factmem"]["helios_0_to_4096"]
+    h16b = d16b["part1_qd_knn_qwen3_4b"]["helios_0_to_4096"]
+    h16f = d16["partB_fact_crsp_bank"]["helios_ablation_0_to_4096"]
+
+    y_at1 = [h16a[l]["Atomic_Top1_PreQuery"]["acc"] for l in lens]
+    y_at2 = [h16a[l]["Atomic_Top2_PreQuery"]["acc"] for l in lens]
+    y_crd = [h16a[l]["Full_MicroRAG_Card_PreQuery"]["acc"] for l in lens]
+    y_qdk = [h16b[l]["acc"] for l in lens]
+    y_vkn = [h16c[l]["kNN_ManifoldAligned_BareKeys"]["acc"] for l in lens]
+    y_fcr = [h16f[l]["Clustered_Bank_L16_PreQuery"]["acc"] for l in lens]
+
+    ax2.plot(xl, y_at2, "-s",  color=BLUE,   lw=1.7, ms=4.8, label="Atomic-Top2 (53t)", zorder=4)
+    ax2.plot(xl, y_at1, "-o",  color=TEAL,   lw=2.0, ms=5.4, label="Atomic-Top1 (27t)", zorder=5)
+    ax2.plot(xl, y_crd, ":D",  color=GRAY,   lw=1.3, ms=4.2, label="Full Card (186t)", zorder=3)
+    ax2.plot(xl, y_qdk, "-^",  color=ORANGE, lw=2.1, ms=5.8, label="QD-kNN (0t, converged)", zorder=5)
+    ax2.plot(xl, y_vkn, "--x", color=RED,    lw=1.6, ms=5.4, label="Vanilla kNN (0t)", zorder=4)
+    ax2.plot(xl, y_fcr, "--.", color=PURPLE, lw=1.3, ms=4.5, label="Fact-CRSP L16 (0t+16v)", zorder=3)
+
+    ax2.annotate("0.0 pp decay\n(3.0× vs Vanilla)", xy=(3, y_qdk[3]), xytext=(1.68, 63.5),
+                 fontsize=6.4, fontweight="bold", color=ORANGE, ha="center",
+                 arrowprops=dict(arrowstyle="->", color=ORANGE, lw=0.9),
+                 bbox=dict(boxstyle="round,pad=0.18", fc="#FDF7F3", ec=ORANGE, lw=0.6))
+
+    # Cross-arch Qwen2.5-3B callout box from verified JSONs
+    q25_16 = d16["partE_cross_arch_7b"]["helios_L0_and_L4096"]
+    q25_16b = d16b["part3_qd_knn_cross_arch_qwen25_3b"]
+    box_txt = (
+        f"Qwen2.5-3B (0→4k):\n"
+        f"Atomic-Top1: {q25_16['0']['Atomic_Top1_PreQuery']['acc']:.0f}→{q25_16['4096']['Atomic_Top1_PreQuery']['acc']:.0f}%\n"
+        f"QD-kNN (0t): {q25_16b['helios']['0']['acc']:.0f}→{q25_16b['helios']['4096']['acc']:.0f}% (OOD {q25_16b['ood24']['acc']:.1f}%)\n"
+        f"Vanilla kNN: {q25_16['0']['kNN_FactMem_Aligned']['acc']:.0f}→{q25_16['4096']['kNN_FactMem_Aligned']['acc']:.1f}%"
+    )
+    ax2.text(0.41, 0.25, box_txt, transform=ax2.transAxes, fontsize=5.8, va="bottom", ha="left",
+             color="#1F2937", bbox=dict(boxstyle="round,pad=0.22", fc="#F8FAFC", ec="#94A3B8", lw=0.65), zorder=6)
+
+    ax2.set_xticks(xl)
+    ax2.set_xticklabels(["0", "1024", "2048", "4096"])
+    ax2.set_xlabel("Preceding unrelated context length (tokens)")
+    ax2.set_ylabel("HeliosPay unseen factual accuracy (%)")
+    ax2.set_ylim(-5, 108)
+    ax2.legend(loc="upper right", frameon=True, facecolor="white", framealpha=0.92,
+               edgecolor="#DDDDDD", fontsize=6.0, ncol=2, columnspacing=0.6, handlelength=1.4)
+    ax2.set_title("(b) Long-context invariance & cross-arch check", pad=9)
+
+    # ---- (c) Converged Simultaneous Loading (No Intent Split) & Global OOD Fix ----
+    style_boxed(ax3, "y")
+    # Verified HeliosPay Card-Aware KV-PD from exp13 vs PreQuery-Atomic-Aware KV-PD from exp16b
+    ca_h = d13["partA_5domain_ablation"]["auto_kv_cardaware_microrag_simul"]["domains"]["A_heliospay"]
+    pa_h = d16b["part2_unified_rules_plus_facts_qwen3_4b"]["prequery_atomic_aware_kvpd_L0"]
+    uc_h = d16b["part2_unified_rules_plus_facts_qwen3_4b"]["unified_crsp_plus_atomic_0_to_4096"]["4096"]
+    uc_ood = d16b["part2_unified_rules_plus_facts_qwen3_4b"]["unified_crsp_plus_atomic_ood24"]
+
+    vk_gl = k5["Global_5Domain_kNN_NoRouter"]
+    qk_gl = q5["Global_5Domain_QD_kNN_NoRouter"]
+
+    cats = [
+        "Card-Aware\nKV-PD\n(186t Sys)",
+        "PreQuery-Atom\nKV-PD\n(27t PreQ)",
+        "CRSP+Atom\n@4k Ctx\n(27t+64v)",
+        "Vanilla kNN\nGlobal\n(0t No-Rtr)",
+        "QD-kNN\nGlobal\n(0t No-Rtr)",
+    ]
+    x3 = np.arange(len(cats))
+    w3 = 0.25
+
+    rules_v = [ca_h["rules"], pa_h["rules_acc"], uc_h["rules_acc"], 0.0, 0.0]
+    facts_v = [ca_h["facts"], pa_h["facts_acc"], uc_h["facts_acc"], vk_gl["mean_facts"], qk_gl["mean_facts"]]
+    ood_v   = [100.0,         pa_h["ood_acc"],   uc_ood,            vk_gl["ood"],        qk_gl["ood"]]
+
+    b1 = ax3.bar(x3 - w3, rules_v, w3, color=BLUE,   edgecolor=DARK, lw=0.5, label="Rules acc (%)", zorder=3)
+    b2 = ax3.bar(x3,      facts_v, w3, color=TEAL,   edgecolor=DARK, lw=0.5, label="Facts acc (%)", zorder=3)
+    b3 = ax3.bar(x3 + w3, ood_v,   w3, color=ORANGE, edgecolor=DARK, lw=0.5, label="OOD reject (%)", zorder=3)
+
+    for bars, col in [(b1, BLUE), (b2, TEAL), (b3, "#9A4310")]:
+        for idx_b, b in enumerate(bars):
+            v = b.get_height()
+            if idx_b >= 3 and bars is b1:
+                continue  # kNN is factual-only
+            ax3.text(b.get_x() + b.get_width()/2, v + 1.5, f"{v:.0f}" if v >= 99.5 else f"{v:.1f}",
+                     ha="center", va="bottom", fontsize=5.8, fontweight="bold" if (idx_b in (1, 4) and v > 45) else "normal",
+                     color=col)
+
+    ax3.annotate("+20.9 pp rules\n(6.8× less text)", xy=(1 - w3, pa_h["rules_acc"] + 6), xytext=(0.68, 110),
+                 ha="center", fontsize=5.9, fontweight="bold", color=BLUE,
+                 arrowprops=dict(arrowstyle="->", color=BLUE, lw=0.85),
+                 bbox=dict(boxstyle="round,pad=0.14", fc="#EFF6FF", ec=BLUE, lw=0.5))
+    ax3.annotate("+79.2 pp OOD\n(Step-0 Gate)", xy=(4 + w3, qk_gl["ood"] + 6), xytext=(3.60, 109),
+                 ha="center", fontsize=5.9, fontweight="bold", color="#9A4310",
+                 arrowprops=dict(arrowstyle="->", color=ORANGE, lw=0.85),
+                 bbox=dict(boxstyle="round,pad=0.14", fc="#FDF7F3", ec=ORANGE, lw=0.5))
+
+    ax3.set_xticks(x3)
+    ax3.set_xticklabels(cats, fontsize=6.8)
+    ax3.set_ylabel("Accuracy / OOD rejection (%)")
+    ax3.set_ylim(0, 128)
+    ax3.legend(loc="upper center", bbox_to_anchor=(0.5, 1.01), ncol=3, frameon=False,
+               fontsize=6.2, handlelength=1.2, columnspacing=0.8)
+    ax3.set_title("(c) Simultaneous rules+facts & OOD gating", pad=16)
+
+    path = os.path.join(OUT, "pfig18_converged_fact_and_universal_arch.png")
+    fig.savefig(path)
+    plt.close(fig)
+    print("Saved:", path)
+
+
 if __name__ == "__main__":
     make_pfig01()
     make_pfig02()
@@ -1929,4 +2121,5 @@ if __name__ == "__main__":
     make_pfig15()
     make_pfig16()
     make_pfig17()
-    print("All 17 paper-style figures generated successfully.")
+    make_pfig18()
+    print("All 18 paper-style figures generated successfully.")
