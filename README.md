@@ -10,7 +10,7 @@ At runtime ([`src/universal_crsp.py`](src/universal_crsp.py)), the preceding con
 | :--- | :--- | :--- | :--- |
 | **1. Procedural Skills** (RL reasoning, coding, agents, formatting) | Low-entropy behavioral modulation over existing base knowledge | **Sliding `CRSP`** (low-RMS layer-0 virtual tokens, split-slot `pre_query` / `post_query`) | **Alg. 1 (`KV-Inv-CRSP`)** output-only KV inversion; **Alg. 2 (`Two-Stage TF-CRSP`)** teacher-free aligned-ref GRPO; byte-exact `safetensors` export + $`-10^9`$ mask |
 | **2. Unseen Private Rules** (multi-condition enterprise logic) | Medium/high-entropy unseen decision rules requiring multi-layer routing | **Auto-Routed `KV-PD`** (all-layer KV prefix, single-domain isolation) | `Micro-RAG`-aware co-loading without intent splitting + **4-token Delta patch** (`v4.2 -> v5.0`) + prefix-randomized long-context option |
-| **3. Unseen Literal Facts** (exact cutoffs, versions, error codes) | High-entropy arbitrary strings that degrade under continuous compression | **Pre-Query `Micro-RAG` (Alg. 3)** (zero-external-embedder frozen-backbone hybrid index, ~24 tok) | Zero-input-token fallback **`QD-kNN`** (null-centered bare-query shadow stream + Step-0 episode gate, 0.0 pp decay across `0 -> 4096`) |
+| **3. Unseen Literal Facts** (exact cutoffs, versions, error codes) | High-entropy arbitrary strings that degrade under continuous compression | **Pre-Query `Micro-RAG` (Alg. 3)** (zero-external-embedder frozen-backbone hybrid index, ~24 tok) | Zero-input-token option **`QD-kNN`** (null-centered context-free query forward pass + first-step similarity gate, 0.0 pp decay across `0 -> 4096`) |
 
 ## Quick Usage (`src/universal_crsp.py`)
 

@@ -183,7 +183,7 @@ def make_pfig01():
     box(56.8, 2.7, 11.6, 6.3, fc="#FFFFFF", ec=TEAL, lw=1.0, ls="--")
     ax.text(62.6, 7.4, "0-Tok Fallback:", ha="center", va="center", fontsize=6.5, fontweight="bold", color=TEAL, zorder=6)
     ax.text(62.6, 5.6, "QD-kNN Memory", ha="center", va="center", fontsize=6.6, fontweight="bold", color="#1A1A1A", zorder=6)
-    ax.text(62.6, 3.8, "Shadow Stream + Gate", ha="center", va="center", fontsize=6.0, color="#555555", zorder=6)
+    ax.text(62.6, 3.8, "Query-Only Pass + Gate", ha="center", va="center", fontsize=5.8, color="#555555", zorder=6)
     arrow(55.6, 5.85, 56.6, 5.85, col=TEAL, lw=1.1, ls="--")
     arrow(55.5, 12.3, 61.7, 9.3, col=TEAL, lw=1.0, ls="--")
 
