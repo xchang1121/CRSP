@@ -1,123 +1,104 @@
-# 面向冻结大语言模型的通用上下文鲁棒模块化注入框架：统一设计与组件消融
+# 面向冻结大语言模型的三类模块化注入方法与消融研究
 
 ## 摘要
 
-在不修改大语言模型主干参数的前提下，如何将多个独立训练的领域行为专家与未在预训练中出现过的私有文档知识模块化地注入同一套冻结主干，并同时满足自由增删、低干扰多专家组合、数千词元长上下文稳定生效以及高并发前缀缓存共享，是持续后训练与多租户部署面临的核心问题。本文提出一套架构无关的统一模块化注入框架 **`U-CRSP`**（[`src/universal_crsp.py`](../src/universal_crsp.py)），并通过跨模型、跨语境与跨长度的逐组件消融实验，系统确立了外部表示空间、离线构造路径、槽位布局、事实记忆通道与服务化导出的设计边界。
+在不修改大语言模型主干参数的前提下，如何将后训练能力与私有文档知识模块化地注入冻结主干，并同时满足自由增删、低干扰组合、长上下文稳定生效与多租户前缀缓存共享，是持续适配与规模化服务面临的核心问题。本文通过跨规模、跨架构与跨上下文长度的系统实验表明，外部注入模块不存在适用于一切任务的单一表示形态；待注入内容的信息熵与先验覆盖度决定了其有效载体，并自然划分为三类场景。
 
-`U-CRSP` 采用**双通道滑动槽位架构**，保持系统提示、多轮对话历史与长检索归档在序列起点原封不动，从而在多租户推理引擎中保留完整的前缀缓存共享能力；全部模块化注入均随当前用户查询动态滑动至查询附近，以维持恒定的短相对距离。在**程序性策略与行为约束通道**中，框架使用经均方根范数上限裁剪的低幅值第 0 层虚拟词元（`CRSP`），通过多槽语境随机化、跨位置输出一致性损失 $`\mathcal{L}_{\text{inv}}`$ 与非目标输出保持损失 $`\mathcal{L}_{\text{null}}`$ 训练，并在推理时采用推理置查询前、格式约束置查询后的分槽组合布局；离线构造则按可用监督提供两条高效路径——利用真实文本初始化的逐层键值缓存代理（`KV-PD`）执行纯输出分布逆向蒸馏（算法 1，`KV-Inv-CRSP`），或在无强化学习教师条件下结合带基座 KL 约束的自举热启动与在线对齐参考多槽 GRPO（算法 2，`Two-Stage TF-CRSP`）。在**模型无关私有知识与事实记忆通道**中，针对冻结主干第 0 层连续表示难以无损编码高熵字面常量的信息论瓶颈，主方案复用冻结主干自身构建无外部嵌入模型的原子级混合检索索引（`Atomic-PreQuery`），将紧邻查询注入的事实上下文压缩至均值 23.5 词元（较完整常量卡片缩短 6.6 倍、较完整文档缩短约 25 倍）；面向不允许增加任何输入词元的受限场景，框架提供无输入词元、无虚拟词元、无需梯度训练的查询解耦输出侧非参数记忆（`QD-kNN-FactMem`），借助空提示去中心化、解耦裸查询影子流与第 0 步事件门控消除长上下文漂移与域外误触发；对于包含复杂多条件逻辑的私有规范文档，则由自动路由的查询前原子感知 `KV-PD` 与 4 词元增量补丁承担规则执行，并可在无需意图分流的情况下与原子事实稳定共载。最后，所有虚拟词元通过派生 `safetensors` 权重表直接导出，配合共享词嵌入模型上的 $`-10^9`$ 输出偏置屏蔽，无需改动推理内核即可在标准词元 ID 引擎上部署。
+围绕上述三分边界，本文提出一套架构无关的统一模块化注入框架（参考实现见 [`src/universal_crsp.py`](../src/universal_crsp.py)）。运行时保持系统提示、多轮历史与长归档文本在序列起点不变，以保留多租户自动前缀缓存（APC）共享；三类能力则在严格冻结主干的条件下分别采用适配其容量边界的轻量机制：（1）**程序性策略**（强化学习激发的推理与约束习惯，属低熵行为调制）采用第 0 层低幅值滑动软提示（`CRSP`），通过多槽语境随机化、输出一致性损失与非目标保持损失训练，按推理置查询前、约束置查询后的分槽方式随查询滑动，并提供基于逐层键值代理的纯输出分布逆向蒸馏（算法 1）与无教师两阶段对齐参考优化（算法 2）两条离线构造路径；（2）**未见私有规则**（预训练未见的多条件业务逻辑）无法压缩进第 0 层向量，转由按域自动路由的逐层键值提示（`KV-PD`）承载，通过查询前微检索感知训练实现与事实的无分流共载，并以 4 词元增量补丁支持规则版本修订与回滚；（3）**未见字面事实**（版本号、精确阈值、错误码等高熵常量）难以无损压缩进任意连续向量，主方案采用复用冻结主干自身表示的查询前微检索（`Micro-RAG`，算法 3），每次仅将单条最相关原子事实注入查询前；在严禁增加任何输入词元的受限场景下，则提供输出侧解耦近邻记忆（`QD-kNN`）作为零输入词元回退，借助空提示去中心化、裸查询影子流与第 0 步事件门控消除长上下文漂移与域外误触发。
 
-在涵盖 7B–35B 规模 23 组公开模型对、四域持续组合、三类跨代与跨规模主干（`Qwen3-4B`、`Eurus-2-7B-PRIME` 7.62B 非共享词嵌入与 `Qwen2.5-3B-Instruct` 原生 FP16）、五域合成私有文档及真实 vLLM 0.34.0 多租户引擎的系统评测中，`U-CRSP` 验证了以下核心结果：（1）单专家与四域组合在 23 组模型对中有 22 组恢复至少 90% 教师增益，四域拼接均值达 67.83%（恢复率 107.5%），六个域外通用基准均值达 56.6%（高于 MOPD 3.1 分），32 并发吞吐达 4 秩 LoRA 的 2.40 倍；（2）真实 vLLM 多租户前缀缓存扩展测试（4096 词元共享前缀，$`N=16\text{–}32`$ 租户）中，滑动槽位保持 99.64% 稳态命中率与 45.4–46.0 ms 首词元延迟（较固定起点 `CSPD` 提速 16.0×–16.3×，吞吐提升 9.0×–13.5×，虚拟词元泄漏为 0）；（3）在四条模型无关事实压缩路线对比中，主方案 `Atomic-PreQuery`（23.5 词元）在五域未见改写事实上的均值达 **90.33%**（高于完整 156 词元卡片 +11.66 个百分点，域外拒答 100.0%），并在 `Qwen2.5-3B` 的 4096 词元长上下文下达到 **100.0%**；`QD-kNN-FactMem` 在双架构上实现 $`0 \to 4096`$ 词元 **0.0 个百分点衰减**（50.0% 持平，较普通 `kNN` 在 4096 词元提升 3.0 倍），并将免路由全局五域域外拒答从 4.17% 恢复至 **83.33%**（+79.16 个百分点）；查询前原子感知 `KV-PD` 在仅注入 27.2 词元且不做意图分流时将 `HeliosPay` 规则准确率提升至 **54.17%**（较系统位完整卡片感知版提高 +20.87 个百分点，事实保持 83.33%）；（4）逐组件消融进一步分离了响应侧直接注意力机理、位置距离退化与分母稀释、全部 36 层因果通路、多专家 6 排列顺序规律以及超参数平稳区间。全部代码、收敛库、单元测试、实验日志与 18 张论文图表索引见 [`README.md`](../README.md)。
+在 7B–35B 规模 23 组模型对、三套跨代跨规模架构、五域未见企业规范基准及真实 vLLM 多租户服务引擎上的主实验与组件消融验证了上述设计的有效性：`CRSP` 恢复了绝大部分强化学习专家增益并在真实多租户引擎上带来量级首词元延迟与吞吐提升；按域路由 `KV-PD` 在私有规则持续学习中消除跨领域遗忘并显著降低推理延迟；`Micro-RAG` 以不足完整常量卡片六分之一的篇幅显著超越整卡检索精度，而 `QD-kNN` 在零输入词元条件下实现了跨架构长上下文零衰减与稳健的域外拒答。全部代码、实验结果与论文图表索引见仓库说明文档（[`README.md`](../README.md)）。
 
 ---
 
 ## 1. 引言
 
-大语言模型的强化学习后训练与企业私有规范适配通常按单一领域独立进行。数学推理、代码生成、软件工程智能体与复杂指令遵循各自依赖不同的数据分布与验证器 [[1]](#ref-1)[[2]](#ref-2)，企业业务规章也需要随合规要求持续更新或回滚。一套面向生产部署的模块化适配系统应当同时满足五项要求：（1）充分恢复各领域专家的能力增量；（2）不损害已有领域性能与基座的通用域外能力；（3）新增、更新或移除任一模块时，无需重新训练其余模块；（4）在包含系统提示、数千词元多轮历史与长检索文本的复杂上下文中保持位置鲁棒，并允许不同租户共享前置长上下文的 KV 缓存；（5）在严格冻结主干参数的前提下，不依赖特定位置编码或模型结构改动即可推广至不同架构与规模的大语言模型。
+大语言模型的后训练能力拓展与企业私有知识适配通常按独立领域演进。数学推理、代码生成、智能体交互与指令遵循各自依赖异构验证信号 [[1]](#ref-1)[[2]](#ref-2)，企业内部规章与业务常量亦需随合规要求持续更新或撤销。理想的模块化注入系统应当在不修改主干权重的前提下，同时满足能力充分恢复、域外通用性保持、自由增删无遗忘、数千词元长上下文稳定生效以及多租户前缀缓存共享五项要求。
 
-现有主流方案在满足上述要求时各有瓶颈。权重空间整合方法（如任务算术 [[3]](#ref-3)、TIES 权重合并 [[4]](#ref-4) 与多教师同策略蒸馏 MOPD [[1]](#ref-1)）将多个专家写入同一份主干权重，每次增删能力都需重新整合，且权重修改容易引入跨任务遗忘和域外退化 [[5]](#ref-5)。低秩适配器（LoRA [[6]](#ref-6)）虽保留各专家权重独立，但在多租户并发请求挂载不同适配器时，每层、每解码步均需执行额外矩阵乘法，显著抬高首词元延迟并压缩并发吞吐；而在外部连续提示路线中，直接固定在序列起点的输入软提示或逐层键值缓存一方面会在离开起点或前置上千词元历史后出现明显衰减，另一方面会因索引 0 处分叉破坏推理引擎的自动前缀缓存（APC）共享。此外，在未见私有知识注入场景中，单靠少量连续向量难以精确编码高熵字面常量（版本号、日期阈值、错误码），而全量检索增强生成（RAG）又会引入数百至数千词元额外上下文和显著延迟开销。
+现有适配路线在同时满足上述要求时各有局限。权重空间整合方法（如任务算术 [[3]](#ref-3)、TIES 权重合并 [[4]](#ref-4) 与多教师同策略蒸馏 MOPD [[1]](#ref-1)）直接改写主干参数，新增能力需重新整合且易导致旧域遗忘与通用能力退化 [[5]](#ref-5)。低秩适配器（LoRA [[6]](#ref-6)）虽将各任务权重隔离，但在多租户并发挂载不同适配器时，每层解码均引入额外矩阵运算，显著拉高延迟并压低吞吐。在外部提示路线中，将连续参数固定在序列起点既会在数千词元长上下文中因位置距离与注意力稀释而衰减，又会因起点词元分叉击穿推理引擎的前缀缓存共享；同时，现有方法往往试图用单一连续向量同时承载推理策略、私有逻辑与精确字面常量，忽视了不同信息形态在冻结主干上的表示边界。
 
-针对上述问题，本文提出架构无关的统一滑动槽位模块化注入框架 **`U-CRSP`**（图 1），并围绕每个核心组件开展受控消融与替代方案对比。与将全部能力强行压入单一外部表示的做法不同，`U-CRSP` 将模块构造、运行时布局与部署导出解耦为三大支柱：
+本文围绕**“向冻结模型注入什么内容”**这一核心问题，通过跨模型与跨语境的受控实验，将模块化注入划分为三类具有清晰容量边界的场景（表 1），并据此构建统一的滑动槽位注入框架（图 1）：
 
-1. **离线构造引擎（Offline Construction Engine）**：针对不同监督条件，统一产出与冻结主干原生兼容的紧凑外部模块。当存在强化学习教师或已归档的逐层键值代理（`KV-PD`）时，通过完整轨迹过滤、Top-64 Rao-Blackwellized 前向散度与仅回复位置词表投影构建策略模块，并经纯输出分布逆向蒸馏（算法 1，`KV-Inv-CRSP`）转化为位置无关的低幅值虚拟词元；当仅有冻结基座与程序化验证器时，通过带基座 KL 约束的自举热启动与在线对齐参考多槽 GRPO（算法 2，`Two-Stage TF-CRSP`）实现无教师构造；对于私有文档知识，则直接复用冻结主干前向表示建立免训练的原子事实混合索引（`Atomic-PreQuery`）与可选输出侧记忆库（`QD-kNN-FactMem`），并为复杂多条件规则提供自动路由 `KV-PD` 与 4 词元增量补丁。
-2. **统一滑动槽位运行时（Unified Sliding-Slot Runtime）**：系统提示、多轮对话历史与长归档检索文本保持在序列起点完全不变，确保多租户请求 100% 共享前缀缓存；随当前用户查询移动的局部注入区采用双通道协同——查询前挂载仅 ~24 词元的原子事实片段（`Atomic-PreQuery`）与低幅值推理/规则虚拟词元（`CRSP @ PreQuery`），查询后挂载格式/指令约束虚拟词元（`CRSP @ PostQuery`）。在严禁增加任何输入词元的预算约束下，运行时可无缝切换至输出侧 `QD-kNN-FactMem`，由轻量裸查询影子流和第 0 步事件门控在完全脱离长历史干扰的条件下执行概率融合。
-3. **无侵入导出与多租户服务（Non-Invasive Export & Serving Matrix）**：虚拟词元直接追加至派生 `safetensors` 词嵌入表并施加 $`-10^9`$ 解码屏蔽，在不改动推理引擎内核的前提下直接兼容 vLLM 等标准词元 ID 服务系统，并在 16–32 并发多租户场景下维持 99.64% 前缀缓存命中率。
+| 注入场景 | 信息特征与先验覆盖 | 第 0 层软提示（`CRSP`） | 逐层键值（`KV-PD`） | 本文收敛主方案 |
+| :--- | :--- | :---: | :---: | :--- |
+| **场景一：程序性策略**（数学、代码、智能体、格式约束） | 底座已有知识，后训练仅调制推理步调与输出偏好（低熵） | **适用**（可滑动、可共享前缀缓存） | 适用（训练快，但固定起点破坏缓存共享） | **滑动 `CRSP`**（分槽组合，辅以算法 1 / 算法 2 离线构造） |
+| **场景二：未见私有规则**（企业多条件审批与合规判断） | 预训练未见的新条件逻辑，需多层注意力协同执行（中高熵） | **不适用**（实测规则准确率趋近于 0） | **适用**（逐层直接注入，支持增量补丁） | **按域路由 `KV-PD`**（微检索感知共载 + 4 词元增量补丁） |
+| **场景三：未见字面事实**（版本号、精确阈值、错误码） | 预训练零先验的任意字符串，连续压缩必然损失字面精度（高熵） | **不适用**（实测召回极低） | **效果有限**（纯键值召回明显低于检索） | **查询前 `Micro-RAG`**（算法 3，约 24 词元）；零输入约束下回退 **`QD-kNN`** |
 
-![图 1：面向冻结大语言模型的通用滑动槽位模块化注入框架 U-CRSP 总览](figures/pfig01_unified_overview.png)
+**表 1：面向冻结大语言模型的三类模块化注入场景及其表示边界。**
 
-**图 1：`U-CRSP` 统一模块化注入框架总览。** **(a)** 离线构造引擎覆盖有教师/键值代理逆向蒸馏（算法 1）、纯验证器无教师两阶段构造（算法 2）以及复用冻结主干的免训练私有事实与规则库构建；**(b)** 统一滑动槽位运行时保持前置系统提示、多轮历史与长归档文本不变以实现 100% 跨租户前缀缓存共享，并将原子事实片段（~24 词元）与程序性分槽 `CRSP` 紧邻当前查询挂载（同时支持无输入词元的 `QD-kNN-FactMem` 输出侧回退分支）；**(c)** 无侵入 `safetensors` 导出与针对任务特性的收敛组件选型。
+![图 1：面向冻结大语言模型的三类场景模块化注入统一框架总览](figures/pfig01_unified_overview.png)
 
-本文的主要贡献总结如下：
-- **提出架构无关的统一框架 `U-CRSP` 与可复用实现**：将滑动低幅值虚拟词元、完整轨迹两级逆向蒸馏（算法 1）、对齐参考无教师多槽优化（算法 2）、无外部嵌入模型的原子事实检索（`Atomic-PreQuery`）、查询解耦第 0 步门控输出侧记忆（`QD-kNN-FactMem`）以及虚拟词元导出收敛为统一接口（[`src/universal_crsp.py`](../src/universal_crsp.py)），在三类跨代与跨规模模型及真实 vLLM 服务引擎上完成端到端验证。
-- **建立表示空间、构造路径与槽位布局的系统消融体系**：通过对固定起点 `CSPD`、逐层 `KV-PD` 与滑动 `CRSP` 开展 45 步加速对照、响应侧因果掩码消融、全部 36 层逐层遮蔽、$`0 \to 8192`$ 同权重长上下文对照、多专家 6 排列顺序消融以及 $`\rho_{\max}`$/$`\lambda_{\text{null}}`$ 敏感性扫描，从机理上界定了深度参数化、幅值约束与分槽布局的作用边界。
-- **揭示冻结主干上事实性知识压缩的模型无关边界并给出收敛方案**：系统探索并消融了四条完全不依赖旋转位置编码改动的模型无关事实压缩路线（极限短文本 `Atomic-PreQuery` 与符号卡片、第 0 层分簇 `Fact-CRSP Bank`、交叉注意力 `MemTok-Compressor` 以及输出侧 `kNN-FactMem`），证实第 0 层连续瓶颈难以无损记忆高熵未见字面常量，并验证 `Atomic-PreQuery`（~23.5 词元，90.33% 精度）与 `QD-kNN-FactMem`（0 输入词元，$`0 \to 4096`$ 零衰减）构成帕累托最优组合；进一步证明将原子事实置于查询前训练的 `KV-PD` 可在不依赖意图分流的前提下以 6.8 倍更短文本无损共载规则与事实。
-- **提供面向生产服务的工程契约与多租户实测证据**：验证回复位置词表投影的显存节省（单样本 4096 词元省 2949.4 MB、零数值误差）、共享词嵌入模型解码屏蔽的必要性，以及真实 vLLM 0.34.0 引擎上滑动槽位相对固定起点的 16.0×–16.3× 首词元延迟加速与 9.0×–13.5× 吞吐提升。
+**图 1：三类场景模块化注入框架总览。** **(a)** 按注入内容划分为程序性策略、未见私有规则与未见字面事实三类离线模块；**(b)** 统一运行时保持前置系统提示、多轮历史与长归档文本不变以实现跨租户前缀缓存共享，在查询局部滑动区协同挂载 `Micro-RAG` 与分槽 `CRSP`（按需叠加路由 `KV-PD` 或零输入回退 `QD-kNN`）；**(c)** 非侵入虚拟词元导出与三类场景选型边界。
+
+本文的主要贡献如下：
+- **确立冻结主干上三类注入场景的表示边界**：在跨规模、跨架构与长上下文评测中，定量区分了低熵程序性策略、未见私有逻辑规则与高熵字面事实三类任务对第 0 层向量、逐层键值与非参数记忆的不同需求，避免以单一表示强行覆盖全部场景。
+- **提出架构无关的统一滑动槽位框架与三项核心算法**：针对程序性策略提出低幅值滑动软提示 `CRSP` 及纯输出逆向蒸馏（算法 1）、无教师对齐参考优化（算法 2）；针对未见私有规则提出微检索感知路由 `KV-PD` 与 4 词元增量补丁；针对未见字面事实提出免外部嵌入模型的查询前 `Micro-RAG`（算法 3）与零输入词元回退 `QD-kNN`，不依赖对位置编码结构的修改，可直接迁移至不同自回归架构。
+- **完成逐组件受控消融与真实服务化验证**：系统消融了作用机理、参数深度、全部 36 层因果通路、$`0 \to 8192`$ 长上下文衰减、多专家全排列顺序、四条事实压缩路线及超参数敏感性，并在真实 vLLM 多租户前缀缓存引擎上实证了虚拟词元导出与解码输出屏蔽的工程收益。
 
 ---
 
-## 2. 统一框架：`U-CRSP` 主方案设计
+## 2. 问题定义与三类场景主方案
 
-### 2.1 问题定义与双通道统一架构
+### 2.1 问题形式化与统一运行时布局
 
-设 $`f_{\theta_0}`$ 为包含 $`N_{\text{layer}}`$ 层、隐藏维度为 $`d`$、分组查询注意力（GQA）键值头数为 $`H_{\text{kv}}`$、单头维度为 $`d_h`$ 的自回归 Transformer 大语言模型，其全部主干参数 $`\theta_0`$ 在离线构造与在线推理期间保持严格冻结。给定当前用户查询 $`x = (x_1, \dots, x_m)`$、任意前置部署语境 $`\mathcal{C}`$（包含系统人设 $`\mathcal{C}_{\text{sys}}`$、多轮对话历史 $`\mathcal{C}_{\text{hist}}`$ 与长检索文档 $`\mathcal{C}_{\text{rag}}`$）以及目标回复 $`y = (y_1, \dots, y_T)`$，冻结基座的条件生成分布记为 $`p_{\theta_0}(y_t \mid \mathcal{C}, x, y_{\lt t})`$。
+设 $`f_{\theta_0}`$ 为包含 $`N_{\text{layer}}`$ 层、隐藏维度为 $`d`$、分组查询注意力（GQA）键值头数为 $`H_{\text{kv}}`$、单头维度为 $`d_h`$ 的自回归 Transformer 模型，其参数 $`\theta_0`$ 在全部训练与推理阶段严格冻结。给定当前用户查询 $`x = (x_1, \dots, x_m)`$、前置语境 $`\mathcal{C}`$（系统提示 $`\mathcal{C}_{\text{sys}}`$、多轮历史 $`\mathcal{C}_{\text{hist}}`$ 与检索归档 $`\mathcal{C}_{\text{rag}}`$）及回复序列 $`y = (y_1, \dots, y_T)`$，冻结基座的条件生成分布记为 $`p_{\theta_0}(y_t \mid \mathcal{C}, x, y_{\lt t})`$。
 
-实际部署中的待注入能力本质上包含两类信息熵截然不同的目标：（1）**低熵程序性策略与行为约束**（例如数学深度推理策略、代码调试习惯、格式与指令遵循约束），其核心在于调整生成轨迹的决策偏好与反思步调，而不要求逐字背诵高熵新常量；（2）**高熵未见私有文档知识**，既包含多分支条件逻辑规则，又包含版本号、精确数值阈值、实体代号与错误码等模型在预训练中从未见过的字面常量。
-
-为此，`U-CRSP` 采用**前缀保持 + 查询局部双通道滑动注入**的统一形式（实现于 [`src/universal_crsp.py`](../src/universal_crsp.py) 中的 `UniversalChatTemplate`、`UniversalPreQueryComposer` 与 `UnifiedCRSPEngine`）：前置语境 $`\mathcal{C}`$ 原样保留于序列起点以兼容推理引擎的自动前缀缓存（APC）；对于任意语义槽位 $`s \in \mathcal{S}`$ 将序列切分为 $`(\mathcal{C}_{\text{pre}}(s), \mathcal{C}_{\text{post}}(s))`$，连续虚拟词元矩阵 $`\mathbf{P} \in \mathbb{R}^{L \times d}`$ 注入第 0 层输入词嵌入流：
+为在复杂长上下文中兼顾注入效果与多租户缓存复用，本文采用**共享前缀不变、模块随查询滑动**的统一运行时布局（图 1(b)，参考实现见 [`src/universal_crsp.py`](../src/universal_crsp.py)）。前置语境 $`\mathcal{C}`$ 始终原样保留于序列起点；对于由语义槽位 $`s \in \mathcal{S}`$ 确定的上下文切分 $`(\mathcal{C}_{\text{pre}}(s), \mathcal{C}_{\text{post}}(s))`$，第 0 层连续虚拟词元矩阵 $`\mathbf{P} \in \mathbb{R}^{L \times d}`$ 按如下方式嵌入输入流：
 
 ```math
 \mathcal{I}_s(\mathcal{C}, x; \mathbf{P}) = \text{Concat}\big(\text{Emb}(\mathcal{C}_{\text{pre}}(s)),\, \mathbf{P},\, \text{Emb}(\mathcal{C}_{\text{post}}(s))\big) \qquad \text{(1)}
 ```
 
-在标准运行时（图 1(b)），框架自动探测不同模型族的对话模板与思考标记边界（支持带 `<think>` 与纯对话模板模型），在共享前缀之后依次拼入当前查询所需的原子事实短句 $`\mathcal{F}_x`$（约 24 词元，置 `pre_query`）、推理或规则虚拟词元 $`\mathbf{P}_{\text{pre}}`$（置 `pre_query`）、用户查询 $`x`$ 以及输出约束虚拟词元 $`\mathbf{P}_{\text{post}}`$（置 `post_query`）。对于仅靠第 0 层向量难以承载的高复杂度私有规则，可叠加按域路由的逐层键值缓存 $`\mathbf{Z}_{\text{KV}}`$；对于严禁增加输入词元的事实检索场景，则由输出侧 `QD-kNN-FactMem` 分支直接融合词表概率。下文 2.2 至 2.5 节逐一给出四大核心组件的主方案设计，并明确各自在后文第 5、6 节中系统对比的替代方案。
+标准推理时，系统自动识别不同模型族的对话模板与思考标记边界，将当前查询所需的原子事实短句（`Micro-RAG`）与推理策略模块置于查询前（`pre_query`），将输出格式与指令约束模块置于查询后（`post_query`）。当任务涉及复杂未见私有规则或零输入词元约束时，分别按需叠加按域路由 `KV-PD` 或输出侧 `QD-kNN`。
 
-### 2.2 核心组件一：滑动槽位低幅值虚拟词元与分槽组合（CRSP）
+### 2.2 场景一（程序性策略）：滑动软提示 `CRSP` 与离线构造
 
-传统前置软提示在离开序列起点（例如插入数千词元历史之后或移至用户查询之后）后普遍出现性能退化，原因在于前置真实语义文本稀释了注意力权重、查询先于软提示出现改变了局部因果顺序，以及高幅值向量对上下文表示产生分布偏移。`U-CRSP` 的行为专家通道围绕六类规范化部署槽位 $`\mathcal{S} = \lbrace \text{start}, \text{post\_system}, \text{pre\_query}, \text{post\_rag}, \text{post\_query}, \text{long\_offset}\rbrace`$（定义于 [`src/slot_positions.py`](../src/slot_positions.py)）设计四项协同约束：
+面向强化学习习得的推理与指令遵循策略，主方案采用第 0 层低幅值滑动软提示 `CRSP`。该设计围绕六类规范化部署槽位 $`\mathcal{S} = \lbrace \text{start}, \text{post\_system}, \text{pre\_query}, \text{post\_rag}, \text{post\_query}, \text{long\_offset}\rbrace`$（定义于 [`src/slot_positions.py`](../src/slot_positions.py)），包含目标约束、离线构造路径与无侵入服务导出三部分。
 
-1. **多槽语境随机化与真实词元初始化**：以任务相关真实词元嵌入初始化 $`\mathbf{P} \in \mathbb{R}^{L \times d}`$，每步训练从覆盖全部六类槽位（含真实长对话与检索文本）的分布 $`q_{\text{slot}}`$ 中采样 $`(s, \mathcal{C})`$。
-2. **每步均方根范数上限裁剪**：为防止连续向量在任意槽位与多专家共存时压制冻结主干的正常上下文编码，每步梯度更新后执行逐行裁剪 $`\mathbf{p}_i \leftarrow \mathbf{p}_i \cdot \min(1,\, \rho_{\max} / \text{RMS}(\mathbf{p}_i))`$（程序性模块默认 $`\rho_{\max} \in [0.035, 0.050]`$）。
-3. **跨槽位输出一致性损失 $`\mathcal{L}_{\text{inv}}`$**：要求模块在任意部署槽位与外部语境下的输出分布对齐无前置语境起点（记为空语境 $`\varnothing`$，计算损失时经停止梯度操作 $`\text{sg}[\cdot]`$ 阻断回传）的参考分布：
+#### 槽位一致性、非目标保持与分槽布局
+
+传统前置软提示在离开序列起点后普遍衰减，源于前置真实文本稀释注意力、查询后槽位改变局部因果顺序以及高幅值向量干扰上下文编码。`CRSP` 以任务相关真实词元嵌入初始化 $`\mathbf{P}`$，训练时每步从覆盖全部槽位的分布 $`q_{\text{slot}}`$ 采样语境 $`(s, \mathcal{C})`$，并逐行裁剪向量均方根范数 $`\text{RMS}(\mathbf{p}_i) \le \rho_{\max}`$（程序性模块默认 $`\rho_{\max} \in [0.035, 0.050]`$）。为同时保障跨位置稳定与多专家低干扰并发，训练联合优化跨槽位一致性损失 $`\mathcal{L}_{\text{inv}}`$（令任意槽位分布对齐无语境起点参考分布 $`\varnothing`$，对参考项停止梯度 $`\text{sg}[\cdot]`$）与对称非目标保持损失 $`\mathcal{L}_{\text{null}}`$（在非目标领域 $`\mathcal{D}_{\neg k}`$ 维持冻结基座分布），并在未占用槽位注入随机占位向量以模拟多专家共存：
 
 ```math
 \mathcal{L}_{\text{inv}}(\mathbf{P}) = \mathbb{E}_{(x,y),\, (s,\mathcal{C}) \sim q_{\text{slot}}} \left[ \frac{1}{T} \sum_{t=1}^{T} D_{\text{KL}}\Big( \text{sg}\big[p_{\theta_0,\mathbf{P}}(\cdot \mid \varnothing, x, y_{\lt t})\big] \, \Big\Vert \, p_{\theta_0,\mathbf{P}}(\cdot \mid s, \mathcal{C}, x, y_{\lt t}) \Big) \right] \qquad \text{(2)}
 ```
 
-4. **组合安全训练与对称非目标保持 $`\mathcal{L}_{\text{null}}`$**：训练单个专家 $`\mathbf{P}^{(k)}`$ 时，在其他未占用槽位注入随机占位向量模拟多专家并发，同时在非目标领域样本 $`\mathcal{D}_{\neg k}`$ 上约束其保持冻结基座原分布：
-
 ```math
 \mathcal{L}_{\text{null}}\big(\mathbf{P}^{(k)}\big) = \mathbb{E}_{(x,y) \sim \mathcal{D}_{\neg k},\, (s,\mathcal{C}) \sim q_{\text{slot}}} \left[ \frac{1}{T} \sum_{t=1}^{T} D_{\text{KL}}\Big( \text{sg}\big[p_{\theta_0}(\cdot \mid \mathcal{C}, x, y_{\lt t})\big] \, \Big\Vert \, p_{\theta_0,\mathbf{P}^{(k)}}(\cdot \mid s, \mathcal{C}, x, y_{\lt t}) \Big) \right] \qquad \text{(3)}
 ```
-
-由此构成组合安全训练的统一目标 $`\mathcal{L}_{\text{safe}}`$（其中 $`\mathcal{L}_{\text{task}}^{\text{co}}`$ 表示带共存占位向量的任务监督项）：
 
 ```math
 \mathcal{L}_{\text{safe}}\big(\mathbf{P}^{(k)}\big) = \mathcal{L}_{\text{task}}^{\text{co}}\big(\mathbf{P}^{(k)}\big) + \lambda_{\text{inv}}\, \mathcal{L}_{\text{inv}}\big(\mathbf{P}^{(k)}\big) + \lambda_{\text{null}}\, \mathcal{L}_{\text{null}}\big(\mathbf{P}^{(k)}\big) \qquad \text{(4)}
 ```
 
-推理期同时挂载多个程序性专家时，主方案默认采用**分槽布局**（推理/求解类专家置 `pre_query`，格式/指令约束类专家置 `post_query`）或将多专家统一置于长历史之后的 `pre_query`，从而同时规避查询后同槽堆叠的顺序偏置以及高幅值模块置于长历史之前的隐状态污染。**第 5 节系统消融的替代方案**包括：仅在起点训练的普通输入软提示、前缀鲁棒 `CSPD`（以概率 $`p_{\text{pr}}`$ 在起点前置随机冻结文本前缀，对比 AdamW 与矩阵正交化优化器 Muon [[9]](#ref-9)）、撤去 $`\mathcal{L}_{\text{inv}}`$ 或 $`\mathcal{L}_{\text{null}}`$ 的变体、同权重固定于起点对照，以及全部双专家与三专家 6 排列位置互换。
+推理并发挂载多个程序性专家时，主方案采用**分槽布局**（推理类置 `pre_query`，约束类置 `post_query`）或将多专家统一置于长历史之后的 `pre_query`，从而消除起点拼接的长程衰减与高幅值前置干扰。第 4.3–4.4 节系统消融的替代方案包括起点固定输入软提示、前缀鲁棒 `CSPD`（对比 AdamW 与正交化优化器 Muon [[9]](#ref-9)）、撤去 $`\mathcal{L}_{\text{inv}}`$ 或 $`\mathcal{L}_{\text{null}}`$ 的变体，以及双专家与三专家全部槽位排列互换。
 
-### 2.3 核心组件二：高效离线构造路径与训练显存优化
+#### 高效离线构造：完整轨迹过滤、算法 1 与算法 2
 
-核心蒸馏目标、完整轨迹过滤与回复位置词表投影实现于 [`src/cspd_core.py`](../src/cspd_core.py)，逐层键值缓存代理实现于 [`src/kv_prefix_core.py`](../src/kv_prefix_core.py)，两条无原教师构造路径实现于 [`src/exp8_kv_inversion_and_tf_cr_sp.py`](../src/exp8_kv_inversion_and_tf_cr_sp.py)、[`src/exp9_multiseed_cr_grpo_and_composition.py`](../src/exp9_multiseed_cr_grpo_and_composition.py) 与 [`src/exp14_crsp_fixes_and_sensitivity.py`](../src/exp14_crsp_fixes_and_sensitivity.py)。
-
-#### 完整轨迹过滤、Top-$`K`$ 前向散度与回复位置投影
-
-在大规模离线验证轨迹上，单专家蒸馏最小化长度归一化负对数似然 [[8]](#ref-8)：
+核心蒸馏损失、完整轨迹过滤与回复位置输出投影实现于 [`src/cspd_core.py`](../src/cspd_core.py)。离线验证轨迹监督采用长度归一化负对数似然 [[8]](#ref-8)（式 (5)）；当教师逐词元概率可离线缓存时，每步保留前 $`K`$ 个高概率词元集合 $`\mathcal{V}_K(t)`$ 及尾概率 $`r_j(t) = 1 - \sum_{v \in \mathcal{V}_K(t)} p_{\theta_j}(v \mid x, y_{\lt t})`$，构建与合并尾类精确前向 KL 等价的 Rao-Blackwellized 交叉熵 $`\mathcal{L}_{\text{RB-CE}}`$（式 (6)，默认 $`K=64`$）：
 
 ```math
 \mathcal{L}_{\text{NLL}}(\mathbf{P}_j) = \mathbb{E}_{(x,y) \sim \mathcal{D}_j} \left[ -\frac{1}{\lvert y \rvert} \sum_{t=1}^{\lvert y \rvert} \log p_{\theta_0}\big(y_t \mid \mathcal{I}(\mathbf{P}_j, x), y_{\lt t}\big) \right] \qquad \text{(5)}
 ```
 
-当离线缓存教师逐词元概率时，每步保留概率最高的 Top-$`K`$ 词元集合 $`\mathcal{V}_K(t)`$ 及剩余尾概率 $`r_j(t) = 1 - \sum_{v \in \mathcal{V}_K(t)} p_{\theta_j}(v \mid x, y_{\lt t})`$，构建与合并尾类空间上精确前向 KL 散度等价的 Rao-Blackwellized Top-$`K`$ 交叉熵（默认 $`K=64`$）：
-
 ```math
 \mathcal{L}_{\text{RB-CE}}(\mathbf{P}_j) = \mathbb{E}_{(x,y) \sim \mathcal{D}_j} \left[ \frac{1}{\lvert y \rvert} \sum_{t=1}^{\lvert y \rvert} \left( -\sum_{v \in \mathcal{V}_K(t)} p_{\theta_j}(v \mid x, y_{\lt t}) \log p_{\theta_0,\mathbf{P}_j}(v \mid x, y_{\lt t}) - r_j(t) \log \Big(1 - \sum_{v \in \mathcal{V}_K(t)} p_{\theta_0,\mathbf{P}_j}(v \mid x, y_{\lt t})\Big) \right) \right] \qquad \text{(6)}
 ```
 
-对于具备显式思考段 `<think>...</think>` 的推理模型，主方案采用**完整轨迹过滤**——仅保留含完整单对思考标签、回答非空且以终止符（EOS）结束的轨迹，避免定长截断破坏停止信号。同时，训练前向传播先提取主干末层隐状态，再**仅在有监督的回复位置执行词表输出头（`lm_head`）投影**，在不引入任何数值误差的前提下省去长前置上下文对应的 $`[B, T_{\text{ctx}}, V]`$ 词表 logits 显存占用。
+对于具备显式思考段的推理模型，训练前执行**完整轨迹过滤**（仅保留包含完整思考标签且正常输出终止符 EOS 的样本），防止定长截断破坏停止信号；前向计算仅在有监督的回复位置执行词表头（`lm_head`）投影，在不引入数值误差的前提下省去前置长上下文的大规模词表显存开销。
 
-#### 逐层键值代理（KV-PD）与纯输出分布逆向蒸馏（算法 1）
+针对不同的离线监督条件，`CRSP` 提供两条高效构造算法（[`src/exp8_kv_inversion_and_tf_cr_sp.py`](../src/exp8_kv_inversion_and_tf_cr_sp.py)、[`src/exp14_crsp_fixes_and_sensitivity.py`](../src/exp14_crsp_fixes_and_sensitivity.py)）：
 
-直接经 36 层反向传播训练第 0 层软提示耗时较高，而在长上下文或固定起点高速迭代场景中，将可训练参数直接置于全部 $`N_{\text{layer}}`$ 层的 GQA 键值缓存（并以长度为 $`L_{\text{kv}}`$ 的真实任务文本前向缓存初始化以匹配各层固有分布尺度）可令每层直接接收本层注意力梯度：
+1. **算法 1：基于纯输出分布的键值逆向蒸馏（`KV-Inv-CRSP`）**。逐层键值缓存 `KV-PD`（第 2.3 节式 (13)）直接接收各层一阶梯度，训练速度远高于跨全网反传的第 0 层软提示，但受旋转位置编码 [[7]](#ref-7) 约束只能固定于起点。算法 1 以 `KV-PD` 作为高效中间代理（或直接使用已归档的 `KV-PD` 而无需原教师），由其在起点生成完整轨迹并缓存 Top-$`K`$ 输出分布 $`p_{\theta_0,\mathbf{Z}_{\text{KV}}}(\cdot \mid \varnothing)`$，随后在多槽位上**仅对齐最终输出分布**（式 (7)，默认不施加中间层特征对齐 $`\lambda_{\text{feat}}=0`$）：
 
 ```math
-\mathbf{Z}_{\text{KV}} = \left\lbrace \big(\mathbf{K}^{(\ell)},\, \mathbf{V}^{(\ell)}\big) \right\rbrace_{\ell=1}^{N_{\text{layer}}}, \quad \mathbf{K}^{(\ell)}, \mathbf{V}^{(\ell)} \in \mathbb{R}^{L_{\text{kv}} \times H_{\text{kv}} \times d_h}, \quad \mathbf{Z}_{\text{KV}}^{(0)} = \text{KV-Cache}\big(f_{\theta_0}(u)\big) \qquad \text{(7)}
+\mathcal{L}_{\text{KV-Inv}}(\mathbf{P}) = \mathbb{E}_{(s,\mathcal{C}) \sim q_{\text{slot}}} \Big[ \mathcal{L}_{\text{RB-CE}}\big(p_{\theta_0,\mathbf{P}}(\cdot \mid s,\mathcal{C}) \, \Vert \, p_{\theta_0,\mathbf{Z}_{\text{KV}}}(\cdot \mid \varnothing)\big) \Big] + \lambda_{\text{inv}}\, \mathcal{L}_{\text{inv}}(\mathbf{P}) \qquad \text{(7)}
 ```
 
-```math
-\text{Attn}^{(\ell)}(\mathbf{Q}_x^{(\ell)}) = \text{Softmax}\left(\frac{\mathbf{Q}_x^{(\ell)} \big[\mathbf{K}^{(\ell)};\, \mathbf{K}_x^{(\ell)}\big]^\top}{\sqrt{d_h}}\right) \big[\mathbf{V}^{(\ell)};\, \mathbf{V}_x^{(\ell)}\big] \qquad \text{(8)}
-```
-
-尽管 `KV-PD` 具备显著的训练提速和深层长程稳定性，但其键张量绑定于序列起点绝对索引 $`[0, L_{\text{kv}}-1]`$ 的旋转位置编码 [[7]](#ref-7)，无法插入长对话中段，也无法支持多租户前缀缓存共享。为此，主方案提出**两级压缩逆向路径（算法 1，`KV-Inv-CRSP`）**：先用紧凑 `KV-PD` 迅速吸收专家行为，再在无需原强化学习教师的条件下，以 `KV-PD` 驱动冻结主干生成完整轨迹并缓存起点 Top-$`K`$ 输出分布 $`p_{\theta_0,\mathbf{Z}_{\text{KV}}}(\cdot \mid \varnothing)`$，随后在多槽位上仅对齐最终输出分布（默认不施加中间层特征约束 $`\lambda_{\text{feat}}=0`$）：
+作为消融对照，第 4.3 节一并检验了逐层键值最小二乘几何拟合（式 (8)）与中间层隐状态联合对齐（$`\lambda_{\text{feat}} \gt 0`$）：
 
 ```math
-\mathcal{L}_{\text{KV-Inv}}(\mathbf{P}) = \mathbb{E}_{(s,\mathcal{C}) \sim q_{\text{slot}}} \Big[ \mathcal{L}_{\text{RB-CE}}\big(p_{\theta_0,\mathbf{P}}(\cdot \mid s,\mathcal{C}) \, \Vert \, p_{\theta_0,\mathbf{Z}_{\text{KV}}}(\cdot \mid \varnothing)\big) \Big] + \lambda_{\text{inv}}\, \mathcal{L}_{\text{inv}}(\mathbf{P}) \qquad \text{(9)}
-```
-
-**第 5.1 节对比的替代逆向方案**包括直接拟合各层键值张量的最小二乘几何拟合（式 (10)）以及加入中间层隐状态对齐项（$`\lambda_{\text{feat}} \gt 0`$）的联合逆向：
-
-```math
-\min_{\mathbf{P}} \frac{1}{N_{\text{layer}}} \sum_{\ell=1}^{N_{\text{layer}}} \left( \frac{\Vert \mathbf{K}^{(\ell)}(\mathbf{P}) - \mathbf{K}_{\text{tgt}}^{(\ell)}\Vert_F^2}{\Vert \mathbf{K}_{\text{tgt}}^{(\ell)}\Vert_F^2} + \frac{\Vert \mathbf{V}^{(\ell)}(\mathbf{P}) - \mathbf{V}_{\text{tgt}}^{(\ell)}\Vert_F^2}{\Vert \mathbf{V}_{\text{tgt}}^{(\ell)}\Vert_F^2} \right) \qquad \text{(10)}
+\min_{\mathbf{P}} \frac{1}{N_{\text{layer}}} \sum_{\ell=1}^{N_{\text{layer}}} \left( \frac{\Vert \mathbf{K}^{(\ell)}(\mathbf{P}) - \mathbf{K}_{\text{tgt}}^{(\ell)}\Vert_F^2}{\Vert \mathbf{K}_{\text{tgt}}^{(\ell)}\Vert_F^2} + \frac{\Vert \mathbf{V}^{(\ell)}(\mathbf{P}) - \mathbf{V}_{\text{tgt}}^{(\ell)}\Vert_F^2}{\Vert \mathbf{V}_{\text{tgt}}^{(\ell)}\Vert_F^2} \right) \qquad \text{(8)}
 ```
 
 ```text
@@ -126,73 +107,107 @@ Algorithm 1: 基于纯输出分布的键值逆向蒸馏（KV-Inv-CRSP）
       向量数 L, 均方根范数上限 ρ_max, 权重 λ_inv, λ_null
 输出: 任意槽位软提示 P* ∈ R^{L × d}
 
-1:  在序列起点挂载 Z_KV 驱动 f_{θ0} 对 X 生成或重打分完整轨迹，缓存每步 Top-K 分布 p_{θ0, Z_KV}(· | ∅)
+1:  在序列起点挂载 Z_KV 驱动 f_{θ0} 对 X 生成或重打分完整轨迹，缓存每步 Top-K 输出分布 p_{θ0, Z_KV}(· | ∅)
 2:  用任务相关的真实词元嵌入初始化 P ∈ R^{L × d}
 3:  for step = 1, ..., T_opt do
 4:      采样小批量轨迹 (x, y) 与语境槽位 (s, C) ~ q_slot
-5:      计算无语境起点参考分布 p_ref = sg[p_{θ0,P}(· | ∅)] 与当前语境分布 p_ctx = p_{θ0,P}(· | s, C)
-6:      计算式 (9) 损失，按需加入共存占位向量与非目标保持损失 λ_null · L_null(P)
-7:      仅在回复位置计算 lm_head 投影并反向更新 P，逐行裁剪: p_i ← p_i · min(1, ρ_max / RMS(p_i))
+5:      计算无语境参考分布 p_ref = sg[p_{θ0,P}(· | ∅)] 与当前语境分布 p_ctx = p_{θ0,P}(· | s, C)
+6:      按式 (7) 计算损失，按需加入共存占位向量与非目标保持项 λ_null · L_null(P)
+7:      仅在回复位置投影并反向更新 P，逐行裁剪范数: p_i ← p_i · min(1, ρ_max / RMS(p_i))
 8:  end for
 9:  return P*
 ```
 
-#### 无强化学习教师的两阶段对齐参考构造（算法 2）
-
-当系统仅有冻结基座 $`f_{\theta_0}`$ 与程序化验证器 $`R(x, y) \in [0, 1]`$ 而无任何教师权重时，主方案采用两阶段构造（算法 2，`Two-Stage TF-CRSP`）：第一阶段在基座多次采样筛选出的通过轨迹 $`\mathcal{D}_{\text{win}}`$ 上执行带基座 KL 约束的多槽自举热启动（式 (11)）；第二阶段以热启动结果 $`\mathbf{P}_{\text{S1}}`$ 作为初值与固定参考策略 $`\pi_{\text{ref}}`$，执行多槽在线组相对策略优化 GRPO [[10]](#ref-10)（式 (12)）。其中一项关键收敛设计是**在线共存参考对齐**：每步采样的语境与共存占位向量必须同步输入策略模型与参考策略 $`\pi_{\text{ref}}`$，从而消除参考分布错位导致的在线 KL 发散。
+2. **算法 2：无教师两阶段对齐参考构造（`Two-Stage TF-CRSP`）**。当仅有冻结基座与程序化验证器 $`R(x, y) \in [0, 1]`$ 时，先在基座采样筛选的正确轨迹 $`\mathcal{D}_{\text{win}}`$ 上执行带基座 KL 约束的多槽自举热启动（式 (9)）；再以热启动参数 $`\mathbf{P}_{\text{S1}}`$ 为初值与固定参考策略 $`\pi_{\text{ref}}`$，开展多槽在线组相对策略优化 GRPO [[10]](#ref-10)（式 (10)）。在线阶段要求策略模型与 $`\pi_{\text{ref}}`$ 接收完全一致的语境及共存占位向量，防止参考分布错位引发优化发散：
 
 ```math
-\mathcal{L}_{\text{Stage1}}(\mathbf{P}) = \mathbb{E}_{(x,y)\sim\mathcal{D}_{\text{win}},\, (s,\mathcal{C})\sim q_{\text{slot}}}\Big[\mathcal{L}_{\text{NLL}}(\mathbf{P}; s,\mathcal{C}) + \beta_{\text{base}}\, D_{\text{KL}}\big(p_{\theta_0}(\cdot \mid s,\mathcal{C}) \, \Vert \, p_{\theta_0,\mathbf{P}}(\cdot \mid s,\mathcal{C})\big)\Big] + \lambda_{\text{inv}}\, \mathcal{L}_{\text{inv}}(\mathbf{P}) \qquad \text{(11)}
+\mathcal{L}_{\text{Stage1}}(\mathbf{P}) = \mathbb{E}_{(x,y)\sim\mathcal{D}_{\text{win}},\, (s,\mathcal{C})\sim q_{\text{slot}}}\Big[\mathcal{L}_{\text{NLL}}(\mathbf{P}; s,\mathcal{C}) + \beta_{\text{base}}\, D_{\text{KL}}\big(p_{\theta_0}(\cdot \mid s,\mathcal{C}) \, \Vert \, p_{\theta_0,\mathbf{P}}(\cdot \mid s,\mathcal{C})\big)\Big] + \lambda_{\text{inv}}\, \mathcal{L}_{\text{inv}}(\mathbf{P}) \qquad \text{(9)}
 ```
 
 ```math
-\mathcal{L}_{\text{Stage2}}(\mathbf{P}) = -\mathbb{E}_{(s,\mathcal{C}),\, \lbrace y_i\rbrace_{i=1}^G} \left[ \frac{1}{G} \sum_{i=1}^{G} \frac{1}{\lvert y_i \rvert} \sum_{t=1}^{\lvert y_i \rvert} \min\Big( r_{i,t} \hat{A}_i,\, \text{clip}(r_{i,t}, 1-\epsilon, 1+\epsilon)\hat{A}_i \Big) - \beta_{\text{kl}}\, D_{\text{KL}}\big(p_{\theta_0,\mathbf{P}} \, \Vert \, \pi_{\text{ref}}\big) \right] \qquad \text{(12)}
+\mathcal{L}_{\text{Stage2}}(\mathbf{P}) = -\mathbb{E}_{(s,\mathcal{C}),\, \lbrace y_i\rbrace_{i=1}^G} \left[ \frac{1}{G} \sum_{i=1}^{G} \frac{1}{\lvert y_i \rvert} \sum_{t=1}^{\lvert y_i \rvert} \min\Big( r_{i,t} \hat{A}_i,\, \text{clip}(r_{i,t}, 1-\epsilon, 1+\epsilon)\hat{A}_i \Big) - \beta_{\text{kl}}\, D_{\text{KL}}\big(p_{\theta_0,\mathbf{P}} \, \Vert \, \pi_{\text{ref}}\big) \right] \qquad \text{(10)}
 ```
 
-其中组内优势 $`\hat{A}_i = (R_i - \bar{R})/(\sigma_R + \delta)`$，重要性比率 $`r_{i,t} = p_{\theta_0,\mathbf{P}}(y_{i,t} \mid s,\mathcal{C}, x, y_{i,\lt t}) / p_{\theta_0,\mathbf{P}_{\text{old}}}(y_{i,t} \mid s,\mathcal{C}, x, y_{i,\lt t})`$。第 5.1 节将其与单槽 RFT、iRFT、DPO、冷启动多槽 GRPO 以及参考输入未对齐版本开展多随机种子消融对比。
+其中组内优势 $`\hat{A}_i = (R_i - \bar{R})/(\sigma_R + \delta)`$，重要性比率 $`r_{i,t} = p_{\theta_0,\mathbf{P}}(y_{i,t} \mid s,\mathcal{C}, x, y_{i,\lt t}) / p_{\theta_0,\mathbf{P}_{\text{old}}}(y_{i,t} \mid s,\mathcal{C}, x, y_{i,\lt t})`$。
 
 ```text
-Algorithm 2: 无强化学习教师的两阶段对齐参考 CRSP 构造（Two-Stage TF-CRSP）
+Algorithm 2: 无教师两阶段对齐参考 CRSP 构造（Two-Stage TF-CRSP）
 输入: 冻结基座 f_{θ0}, 训练集 X, 验证器 R(x, y), 槽位分布 q_slot,
       组采样数 G, 裁剪阈值 ε, 权重 β_base, β_kl, λ_inv, 范数上限 ρ_max
 输出: 任意槽位软提示 P* ∈ R^{L × d}
 
-1:  用 f_{θ0} 对 X 采样多路回复，筛选满足 R(x, y)=1 的轨迹集 D_win
-2:  最小化式 (11) 并每步裁剪范数 ρ_max，得到热启动参数 P_S1
+1:  用 f_{θ0} 对 X 多路采样，筛选满足 R(x, y)=1 的通过轨迹集 D_win
+2:  最小化式 (9) 并每步裁剪范数 ρ_max，得到热启动参数 P_S1
 3:  令 P ← P_S1，固定参考策略 π_ref ← p_{θ0, P_S1}
 4:  for step = 1, ..., T_rl do
-5:      采样提示 x、槽位 (s, C) ~ q_slot 及共存占位向量，在完全一致的输入下为策略与 π_ref 采样 G 条轨迹 {y_i}
-6:      通过验证器计算奖励 R_i 与组内优势 Â_i，按式 (12) 更新 P 并裁剪 ρ_max
+5:      采样提示 x、槽位 (s, C) ~ q_slot 与共存占位向量，在相同输入下为策略与 π_ref 采样 G 条轨迹 {y_i}
+6:      计算验证奖励 R_i 与组内优势 Â_i，按式 (10) 更新 P 并裁剪 ρ_max
 7:  end for
 8:  return P*
 ```
 
-### 2.4 核心组件三：模型无关私有知识与事实记忆通道
+#### 非侵入虚拟词元导出与解码输出屏蔽
 
-当注入对象变为模型在预训练中从未见过的企业私有规范文档时，第 6 节的受控实验表明：第 0 层连续向量（无论是分簇软提示库还是交叉注意力压缩器）均存在明显的信息容量墙，难以无损编码精确数字、日期阈值和实体代号。为此，`U-CRSP` 设计了一套**完全不依赖特定位置编码改动的模型无关分层记忆通道**（统一封装于 [`src/universal_crsp.py`](../src/universal_crsp.py)）：
+为免改推理引擎内核而直接兼容 vLLM 与 SGLang，导出流程（[`src/virtual_tokens_export.py`](../src/virtual_tokens_export.py)）将各 `CRSP` 矩阵追加至派生 `safetensors` 权重的 `model.embed_tokens.weight` 末尾，其余分片经符号链接复用并做 SHA-256 校验，推理时仅向目标槽位插入虚拟词元 ID。在输入与输出词嵌入共享权重（tied embeddings）的主干（如 Qwen3 [[11]](#ref-11)）上，追加的高幅值虚拟词元行会同时参与输出词表打分，因此服务侧须对全部虚拟词元 ID 及词表填充位施加 $`-10^9`$ 级别的输出 logit 偏置屏蔽（或启用原始词表白名单）。由于前置上下文对所有并发租户保持不变，推理引擎的前缀缓存树可在不同专家组合之间完整复用前置长上下文的 KV 缓存。
 
-1. **主事实记忆层——免训练查询前原子检索（`Atomic-PreQuery`）**：将每份私有文档预先拆分为独立自洽的单条原子事实句（均长约 20–24 词元，不含多条件规则正文）。为避免引入外部嵌入模型，框架直接复用冻结主干自身末层均值隐藏向量作为语义表示（`FrozenBackboneHybridIndex`），与领域实体词元重合度加权融合后执行两级路由——先按阈值判定目标领域并拒绝域外查询，再从目标域原子库中检索 Top-1（均值 23.5 词元）或 Top-2（均值 46.4 词元）单句事实，直接紧邻当前用户查询注入 `pre_query` 槽位。该层无需任何梯度训练，文档修订或增删（如 `v4.2 → v5.0`）仅需替换对应条目即可即时生效且不存在旧版残留，并可原样迁移至任意自回归模型架构。
-2. **零输入词元回退层——查询解耦第 0 步门控输出侧记忆（`QD-kNN-FactMem`）**：针对严禁增加任何提示词元或虚拟词元的受限部署，框架参考输出侧非参数记忆思路 [[73]](#ref-73)，离线仅通过一次前向传播（无梯度训练）用裸查询构建与推理流形对齐的键值对库 $`\mathcal{M} = \lbrace (\hat{\mathbf{k}}_i, v_i, \text{step}_i)\rbrace`$，并以独立于私有文档的通用空提示隐状态均值 $`\boldsymbol{\mu}_{\text{null}}`$ 去中心化以消除上下文表示空间的各向异性 [[76]](#ref-76)。为克服普通隐藏状态 `kNN` 在长上下文下因历史残留印记导致相似度塌缩，以及全局无路由库在解码续写步（$`t \ge 1`$）高频误触发域外查询的两项结构性缺陷，`QD-kNN-FactMem` 引入两项收敛机制：
-   - **裸查询影子流解耦**：仅对当前裸查询与已生成词元 $`[x; y_{\lt t}]`$（约 20–40 词元）维护轻量影子前向状态 $`\mathbf{h}_{\text{bare},t}`$ 用于记忆检索，使其完全免疫于主模型 0 至 4096 词元前置历史的表示漂移；
-   - **第 0 步事件门控（Step-0 Episode Gate）**：仅在生成首步（$`t=0`$）将归一化去中心化状态 $`\hat{\mathbf{h}}_{\text{bare},0}`$ 与库中第 0 步键集匹配，若最大余弦相似度低于在独立空提示集上校准的门控阈值 $`\tau_0`$，则整轮回复关闭记忆融合（域外零干扰）；门控激活后，每步将记忆分布 $`p_{\text{mem}}`$ 与主模型在完整长上下文上的分布 $`p_{\text{main}}`$ 线性融合：
+### 2.3 场景二（未见私有规则）：按域路由 `KV-PD` 与增量补丁
 
-```math
-p_{\text{out}}(y_t) = \begin{cases} (1 - \alpha)\, p_{\text{main}}(y_t \mid \mathcal{C}, x, y_{\lt t}) + \alpha\, p_{\text{mem}}\big(y_t \mid \text{Norm}(\mathbf{h}_{\text{bare},t} - \boldsymbol{\mu}_{\text{null}})\big), & \text{若 } s_0 \ge \tau_0 \text{ 且 } s_t \ge \tau_t \\ p_{\text{main}}(y_t \mid \mathcal{C}, x, y_{\lt t}), & \text{否则} \end{cases} \qquad \text{(13)}
-```
-
-3. **复杂私有规则层——自动路由查询前原子感知 `KV-PD` 与 4 词元增量补丁**：对于包含多分支条件逻辑的私有规范规则，由自动路由的逐层 `KV-PD`（$`L_{\text{kv}}=16/32`$）承担规则推理；训练时以 50% 概率在 `pre_query`（用户轮内部，而非系统提示轮）混入对应 `Atomic-Top1` 短事实（称为**查询前原子感知 `KV-PD`**），从而避免动态文本扰动 `KV-PD` 在系统轮的键值流形，使推理期无需意图分流即可同时挂载规则与原子事实。当旧版规则发生不兼容修订时，冻结旧缓存 $`\mathbf{Z}_{\text{KV}}^{(v_{\text{old}})}`$ 并在末尾追加 4 词元增量补丁（移除切片即可瞬间回滚）：
+模型在预训练中从未见过的多条件企业规范逻辑难以仅靠第 0 层输入向量稳定表达（第 4.4 节与第 5.2 节消融显示其规则准确率为 0%）。对此，主方案将可训练参数直接置于全部 $`N_{\text{layer}}`$ 层 GQA 注意力前端（[`src/kv_prefix_core.py`](../src/kv_prefix_core.py)），并以长度为 $`L_{\text{kv}}`$ 的规范文本前向缓存初始化，以匹配各层固有尺度：
 
 ```math
-\mathbf{Z}_{\text{KV}}^{(v_{\text{new}})} = \big[\text{sg}\big(\mathbf{Z}_{\text{KV}}^{(v_{\text{old}})}\big);\, \Delta\mathbf{Z}_{\text{KV}}\big] \qquad \text{(14)}
+\mathbf{Z}_{\text{KV}} = \left\lbrace \big(\mathbf{K}^{(\ell)},\, \mathbf{V}^{(\ell)}\big) \right\rbrace_{\ell=1}^{N_{\text{layer}}}, \quad \mathbf{K}^{(\ell)}, \mathbf{V}^{(\ell)} \in \mathbb{R}^{L_{\text{kv}} \times H_{\text{kv}} \times d_h}, \quad \mathbf{Z}_{\text{KV}}^{(0)} = \text{KV-Cache}\big(f_{\theta_0}(u)\big) \qquad \text{(11)}
 ```
 
-在长对话场景中，可进一步对私有文档 `KV-PD` 施加 0–2048 词元前缀随机化训练以在单会话内维持长程规则推理。**第 6 节系统对比的替代方案**涵盖：传统顺序 LoRA、完整常量卡片 `Micro-RAG`（156 词元）、规则与事实意图分流、系统位卡片感知 `KV-PD`、极限符号缩写卡片（`Symbolic Card`）、第 0 层分簇与单体 `Fact-CRSP Bank`、交叉注意力 `MemTok-Compressor`、带文档键与裸查询键的普通 `kNN-FactMem`，以及完整文档全文 RAG（关闭/开启思考）。
+```math
+\text{Attn}^{(\ell)}(\mathbf{Q}_x^{(\ell)}) = \text{Softmax}\left(\frac{\mathbf{Q}_x^{(\ell)} \big[\mathbf{K}^{(\ell)};\, \mathbf{K}_x^{(\ell)}\big]^\top}{\sqrt{d_h}}\right) \big[\mathbf{V}^{(\ell)};\, \mathbf{V}_x^{(\ell)}\big] \qquad \text{(12)}
+```
 
-### 2.5 核心组件四：无侵入虚拟词元导出、输出屏蔽与前缀缓存共享
+围绕私有规则的持续学习、与事实共载及版本演进，方案配套三项机制：
+1. **自动路由与单域隔离**：私有规则缓存的参数偏移幅度显著高于程序性专家，直接拼接多域规则缓存会产生严重冲突。系统利用与第 2.4 节统一的冻结主干混合路由器仅加载 Top-1 目标领域缓存，低于域外阈值时回退为空缓存；新增或删除规范域只需增删对应缓存文件，天然避免跨领域遗忘。
+2. **微检索感知共载与长上下文适配**：标准无事实语境下训练的 `KV-PD` 在推理时直接叠加外部事实文本会出现明显干扰。通过在 `KV-PD` 训练阶段以 50% 概率在用户轮查询前（`pre_query`，而非系统提示轮）混入对应单条 `Micro-RAG` 事实，系统无需额外的规则/事实意图分流器即可稳定共载二者。面对上千词元的多轮长对话，可进一步在训练中随机混入长无关前缀（前缀随机化 `KV-PD`），或在高精度要求下通过无历史隔离子调用加载短上下文 `KV-PD`。
+3. **4 词元增量补丁更新**：规范条款发生不兼容修订时，冻结旧版缓存 $`\mathbf{Z}_{\text{KV}}^{(v_{\text{old}})}`$，仅在末尾训练追加极短增量切片 $`\Delta\mathbf{Z}_{\text{KV}}`$（移除切片即可瞬时回滚）：
 
-为使 `U-CRSP` 的第 0 层虚拟词元直接运行在 vLLM、SGLang 等标准词元 ID 推理引擎上而无需修改底层注意力内核，导出工具（[`src/virtual_tokens_export.py`](../src/virtual_tokens_export.py)）将各专家矩阵追加至派生 `safetensors` 权重的 `model.embed_tokens.weight` 末尾，其余原始权重分片通过符号链接复用并执行 SHA-256 校验。推理时仅需将对应虚拟词元 ID 序列插入 `pre_query` 或 `post_query` 槽位。
+```math
+\mathbf{Z}_{\text{KV}}^{(v_{\text{new}})} = \big[\text{sg}\big(\mathbf{Z}_{\text{KV}}^{(v_{\text{old}})}\big);\, \Delta\mathbf{Z}_{\text{KV}}\big] \qquad \text{(13)}
+```
 
-针对输入与输出词嵌入共享权重（tied embeddings）的主干（如 Qwen3 [[11]](#ref-11)），追加的高幅值虚拟词元行会同时作为输出分类头权重参与词表打分，若不加以约束可能在解码阶段被意外采样。因此，`U-CRSP` 在服务接口中强制要求对全部虚拟词元 ID 及词表填充位施加 $`-10^9`$ 级别的输出 logit 偏置屏蔽（或启用原始词表白名单）。由于前置系统提示、多轮对话与长检索归档在所有租户请求中保持完全一致，多租户推理引擎的前缀缓存树（如 vLLM Automatic Prefix Caching / RadixAttention）可在不同专家组合之间共享整段长前置 KV 缓存。
+### 2.4 场景三（未见字面事实）：查询前微检索 `Micro-RAG` 与零输入回退 `QD-kNN`
+
+版本号、精确阈值、时间截点与错误码等未见字面常量属于高熵任意字符串，第 6.1 节的受控对比表明无论是第 0 层连续压缩器还是逐层键值缓存均难以无损记忆。为此，本文围绕“完全不改动模型架构与位置编码”的原则，设计了以**查询前微检索（`Micro-RAG`）**为主、**解耦近邻记忆（`QD-kNN`）**为零输入词元回退的双层事实记忆方案。
+
+#### 主方案：查询前微检索（`Micro-RAG`，算法 3）
+
+与向提示中拼入整篇文档或整张常量汇总卡片不同，`Micro-RAG` 将每份私有文档的字面常量预先切分为彼此独立的单句原子事实（每句约 20 词元，不含多条件规则正文）。为避免引入外部嵌入模型，方案直接复用冻结主干自身末层均值隐状态构建词法与语义混合索引，先执行领域路由与域外拒答，再仅将最相关的单条（Top-1，或按需 Top-2）原子事实紧邻当前查询注入 `pre_query` 槽位。该过程无需梯度训练，不改动前置共享缓存，且版本更新仅需原地替换对应条目，不存在旧版残留。
+
+```text
+Algorithm 3: 免外部嵌入模型的查询前微检索（Micro-RAG）
+输入: 冻结主干 f_{θ0}, 领域描述集 {d_m}, 各域原子事实句集 {(k_{m,j}, v_{m,j})},
+      当前用户查询 x, 前置语境 C, 域外阈值 τ_ood, 检索条数 K_ret (默认 1)
+输出: 注入原子事实后的提示序列
+
+// 离线索引（0 梯度）
+1:  定义主干编码函数 e(s) = Normalize(MeanPool(f_{θ0}^{last}(s)))
+2:  对每个领域描述 d_m 与每条原子事实键 k_{m,j} 预计算单位向量 e(d_m) 与 e(k_{m,j})
+
+// 在线检索与查询前挂载
+3:  计算查询向量 e(x) 及词元集合 T(x)
+4:  对每个领域 m 计算混合得分 S_dom(m) = w_sem · cos(e(x), e(d_m)) + w_lex · Overlap(T(x), T(d_m))
+5:  取 m* = argmax_m S_dom(m)；若 S_dom(m*) < τ_ood，则判定为域外并返回原序列 [C; x]
+6:  在领域 m* 内计算每条事实得分 S_fact(j) = α_f · cos(e(x), e(k_{m*,j})) + (1 - α_f) · Overlap(T(x), T(k_{m*,j}))
+7:  选取 Top-K_ret 原子事实拼装短片段 F_x，保持前置语境 C 不变并输出 [C; F_x; x]
+```
+
+#### 零输入词元回退：解耦近邻记忆（`QD-kNN`）
+
+在严禁增加任何提示词元或虚拟词元的受限部署中，可切换至输出侧非参数记忆 `QD-kNN`（借鉴近邻语言模型思路 [[73]](#ref-73)）。离线阶段无需梯度训练，仅用裸查询自学习问答轨迹经一次前向传播记录预测每个答案词元前的末层隐状态、目标词元 ID 与生成步号 $`(\mathbf{h}_i, v_i, t_i)`$，并减去独立通用空提示集上的末层均值向量 $`\boldsymbol{\mu}_{\text{null}}`$ 以消除预训练表示空间的各向异性 [[76]](#ref-76)。
+
+普通输出侧近邻检索在复杂部署中存在两项结构性缺陷：一是长上下文历史印记会导致末层隐状态漂移从而检索失效，二是多域无路由库在解码续写步（$`t \ge 1`$）易对通用词元误触发从而破坏域外拒答。`QD-kNN` 通过两项机制协同修复：（1）**裸查询影子流解耦**——检索键仅由输入为裸查询与已生成词元 $`[x; y_{\lt t}]`$ 的轻量影子前向状态 $`\mathbf{h}_{\text{bare},t}`$ 提供，完全脱离主模型前置长历史干扰；（2）**第 0 步事件门控**——仅在生成首步将去中心化状态与库中第 0 步键集匹配，若最大相似度 $`s_0`$ 低于在空提示集上独立校准的阈值 $`\tau_0`$，则整轮回复关闭记忆融合；门控激活后，每步将记忆近邻分布 $`p_{\text{mem}}`$ 与主模型完整长上下文分布 $`p_{\text{main}}`$ 融合：
+
+```math
+p_{\text{out}}(y_t) = \begin{cases} (1 - \alpha)\, p_{\text{main}}(y_t \mid \mathcal{C}, x, y_{\lt t}) + \alpha\, p_{\text{mem}}\big(y_t \mid \text{Norm}(\mathbf{h}_{\text{bare},t} - \boldsymbol{\mu}_{\text{null}})\big), & \text{若 } s_0 \ge \tau_0 \text{ 且 } s_t \ge \tau_t \\ p_{\text{main}}(y_t \mid \mathcal{C}, x, y_{\lt t}), & \text{否则} \end{cases} \qquad \text{(14)}
+```
+
+第 6.1 节将 `Micro-RAG`（算法 3）与 `QD-kNN` 同整张常量卡片、符号缩写卡片、第 0 层分簇事实软提示（`Fact-CRSP`）、记忆词元压缩器（`MemTok`）及普通 `kNN` 进行了系统消融对比。
 
 ---
 
@@ -200,7 +215,7 @@ p_{\text{out}}(y_t) = \begin{cases} (1 - \alpha)\, p_{\text{main}}(y_t \mid \mat
 
 ### 3.1 统一评估指标
 
-除各基准的绝对准确率、规则/事实拆分准确率、域外拒答率、完成率（最大生成预算内结束思考并给出最终答案的比例）及完成准确率外，本文使用三项相对指标定量刻画能力恢复与内部机理：
+除各任务绝对准确率、规则/事实拆分准确率、域外拒答率、预算内完成率与完成准确率外，本文使用三项相对指标度量恢复幅度与作用机理：
 
 1. **教师增益恢复率（Recovery, $`R`$）**：记基座、教师与挂载模块模型的得分分别为 $`A_S`$、$`A_T`$ 与 $`A_{S+P}`$（$`A_T \gt A_S`$）：
 
@@ -208,39 +223,36 @@ p_{\text{out}}(y_t) = \begin{cases} (1 - \alpha)\, p_{\text{main}}(y_t \mid \mat
 R = \frac{A_{S+P} - A_S}{A_T - A_S} \times 100\% \qquad \text{(15)}
 ```
 
-2. **留出分布对齐增益（Distributional Alignment Gain, $`G`$）**：在固定留出轨迹和相同测试语境下，记基座与候选模型 $`A`$ 相对目标教师 $`T`$ 的前向 KL 散度分别为 $`D_{\text{KL}}(T \Vert S)`$ 与 $`D_{\text{KL}}(T \Vert A)`$：
+2. **留出分布对齐增益（Distributional Alignment Gain, $`G`$）**：在固定留出轨迹与相同语境下，记基座与候选模型 $`A`$ 相对目标教师 $`T`$ 的前向 KL 散度分别为 $`D_{\text{KL}}(T \Vert S)`$ 与 $`D_{\text{KL}}(T \Vert A)`$：
 
 ```math
 G(A) = \left(1 - \frac{D_{\text{KL}}(T \Vert A)}{D_{\text{KL}}(T \Vert S)}\right) \times 100\% \qquad \text{(16)}
 ```
 
-多槽位评测中，在指定槽位语境下计算的对齐增益记为同语境增益 $`G_{\text{ctx}}`$；同一模块在目标槽位与无语境起点之间的输出分布 KL 散度记为跨位置漂移 $`D_{\text{drift}}`$（越低表示跨位置越稳定）。
+多槽位评测中，在目标槽位语境下测得的增益记为同语境增益 $`G_{\text{ctx}}`$；同一模块在目标槽位与无语境起点间的输出 KL 散度记为跨位置漂移 $`D_{\text{drift}}`$（越低越稳定）。
 
-3. **注意力路径增益保留率（Improvement Kept, $`K`$）**：在因果注意力掩码消融中，记全路径模型为 $`S+P`$、对照基线为 $`B`$（基座或全屏蔽状态），受限路径 $`A`$ 保留的改善比例定义为：
+3. **注意力路径增益保留率（Improvement Kept, $`K`$）**：在因果掩码消融中，记全路径模型为 $`S+P`$、对照基线为 $`B`$，受限路径 $`A`$ 保留的改善比例定义为：
 
 ```math
 K(A) = \frac{D_{\text{KL}}(T \Vert B) - D_{\text{KL}}(T \Vert A)}{D_{\text{KL}}(T \Vert B) - D_{\text{KL}}(T \Vert S+P)} \times 100\% \qquad \text{(17)}
 ```
 
-### 3.2 模型与五组评测基准
+### 3.2 模型与评测基准
 
-评测解析器与私有文档数据集分别实现于 [`src/benchmarks.py`](../src/benchmarks.py) 与 [`src/domain_docs_extended.py`](../src/domain_docs_extended.py)，全部 18 张论文图表由 [`src/plot_paper_style_figures.py`](../src/plot_paper_style_figures.py) 直接从已归档实验 JSON 生成。
+评测解析器、私有文档数据与全部 18 张论文图表的复现脚本分别位于 [`src/benchmarks.py`](../src/benchmarks.py)、[`src/domain_docs_extended.py`](../src/domain_docs_extended.py) 与 [`src/plot_paper_style_figures.py`](../src/plot_paper_style_figures.py)。实验围绕三类场景构建对应评测基准：
 
-1. **跨规模单专家与四域组合基准**：单专家实验涵盖 7B 至 35B 参数规模的 23 组稠密与 MoE 公开模型对（256 向量软提示）。核心受控消融主要在 36 层 `Qwen3-4B` [[11]](#ref-11) 主干 `M2RL-SFT` [[1]](#ref-1)（原生上下文窗口 32,768 词元）上完成；四域组合基准包括数学（AIME24）、代码（LiveCodeBench v5 [[12]](#ref-12)）、科学（GPQA-Diamond [[13]](#ref-13)）与指令遵循（下简称 IF，基准为 IFBench [[14]](#ref-14)）四个强化学习教师（200 步 Muon，128–256 随机前缀）及六项域外基准（XSTest [[15]](#ref-15)、TruthfulQA [[16]](#ref-16)、BFCL [[17]](#ref-17)、TriviaQA [[18]](#ref-18)、BBEH [[19]](#ref-19)、FinQA [[20]](#ref-20)）。受控消融采用 Top-64 前向散度（45、60 或 100 步，对比 512 词元截断与完整 `</think>` + EOS 轨迹），评测留出 `IFEval`（$`N=48/96`$）、`IFBench`（$`N=32/40/64`$）与 `MATH` [[21]](#ref-21)（$`N=32/48`$）。
-2. **跨架构与真实多租户服务基准**：除 4B `Qwen3` 共享词嵌入主干外，额外引入两套跨代、跨规模架构——（a）7.62B 参数、28 层、隐藏维度 $`d=3584`$、4 键值头且采用**非共享词嵌入**（`tie_word_embeddings=False`）的 `PRIME-RL/Eurus-2-7B-SFT → Eurus-2-7B-PRIME` [[27]](#ref-27)（评测 `MATH-500` 六槽位与 $`0 \to 4096`$ 长上下文）；（b）3.09B 参数、36 层、$`d=2048`$、原生 FP16 的 `Qwen2.5-3B-Instruct`（跨架构复验全部事实压缩路线与 `QD-kNN-FactMem`）。服务化测试在单卡 B200（SGLang，`GPT-OSS-20B`）与单卡 L4（实时 `vLLM 0.34.0`，开启 `enable_prefix_caching=True`，61,952 词元 KV 池）上测定多租户并发吞吐、前缀命中率、首词元延迟与虚拟词元屏蔽安全性。
-3. **六槽位鲁棒性与多专家并发基准**：在六类语义槽位（含 420 词元无关检索噪声的 `post_rag` 与超千词元历史的 `long_offset`）上测定 $`G_{\text{ctx}}`$、$`D_{\text{drift}}`$、三随机种子（42、108、202）稳定性、三专家分槽并发（文档置 `post_system`、数学置 `pre_query`、指令置 `post_query`）Top-32 干扰矩阵以及超参数 $`\rho_{\max}`$/$`\lambda_{\text{null}}`$ 敏感性。
-4. **长上下文衰减（$`0 \to 8192`$）与注入顺序基准**：从 `Salesforce/wikitext` 抽取 126 段不重复真实文本并结合多轮对话历史，构造 $`L_{\text{ctx}} \in \lbrace 0, 512, 1024, 2048, 4096, 8192\rbrace`$ 评测集，测定单/双/四专家衰减、9 层注意力占比、全部 36 层直接响应通路因果遮蔽、双专家分槽与同槽互换及三专家全 $`3!=6`$ 排列。
-5. **五域未见私有文档持续学习与模型无关事实压缩基准**：构建五份完全合成、冻结基座未在预训练中见过的企业规范文档——`HeliosPay v4.2`（含不兼容修订版 `v5.0`）、`NVX-418`、`Litho-X9`、`GridPulse-9` 与 `Meridian-C3`（完整文档均长 584.2 词元），共含 172 道域内多条件规则与改写常量事实题（其中 52 道未见改写事实题 + `v5.0` 8 道修订事实题）以及 24 道域外拒答题，系统评测 2×2 `Micro-RAG` 消融、四条模型无关事实压缩路线与无意图分流联合加载。
+1. **场景一基准（程序性策略、跨架构与多租户服务）**：单专家泛化覆盖 7B–35B 规模的 23 组公开稠密与 MoE 模型对；多专家组合在 36 层 `Qwen3-4B` [[11]](#ref-11) 主干 `M2RL-SFT` [[1]](#ref-1) 上评测数学（AIME24）、代码（LiveCodeBench v5 [[12]](#ref-12)）、科学（GPQA-Diamond [[13]](#ref-13)）、指令遵循（IFBench [[14]](#ref-14)）及六项域外通用基准（XSTest [[15]](#ref-15)、TruthfulQA [[16]](#ref-16)、BFCL [[17]](#ref-17)、TriviaQA [[18]](#ref-18)、BBEH [[19]](#ref-19)、FinQA [[20]](#ref-20)）。受控消融涵盖六类槽位、三随机种子留出 `IFEval`、`IFBench`、`MATH` [[21]](#ref-21) 与基于 `Salesforce/wikitext` 非重复文本构造的 $`0 \to 8192`$ 长上下文；跨架构复验采用 28 层、7.62B 参数非共享词嵌入模型对 `Eurus-2-7B-SFT → Eurus-2-7B-PRIME` [[27]](#ref-27)；服务化实测分别在单卡 B200（SGLang，`GPT-OSS-20B`）与单卡 L4（实时 `vLLM 0.34.0`，开启自动前缀缓存，KV 池容量 61,952 词元）上完成。
+2. **场景二与场景三基准（五域未见私有规范与事实压缩）**：构建五份完全合成、预训练未见的企业规范文档（`HeliosPay v4.2` 及其不兼容修订版 `v5.0`、`NVX-418`、`Litho-X9`、`GridPulse-9`、`Meridian-C3`），共含 172 道域内多条件规则与未见改写事实题（另含 8 道 `v5.0` 修订事实题）及 24 道域外拒答题，并在 `Qwen3-4B` 与 36 层原生 FP16 跨代模型 `Qwen2.5-3B-Instruct` 上评测 $`0 \to 4096`$ 长上下文下的规则执行、事实召回、版本热更新与域外拒答。
 
 ---
 
-## 4. 主实验：端到端性能、跨架构泛化与真实多租户服务验证
+## 4. 场景一实验：程序性策略的滑动软提示 `CRSP` 与组件消融
 
-本节首先汇报 `U-CRSP` 统一框架在跨规模单专家恢复、四域持续组合、跨模型架构泛化以及真实多租户推理引擎上的主实验性能；针对框架内部每个组件的机理、消融与替代方案对比则系统展开于第 5 节与第 6 节。
+本节系统评测第 0 层软提示在程序性策略场景下的能力恢复、多专家持续组合、跨架构泛化与真实多租户服务表现，随后逐一消融作用机理、表示深度、离线构造路径、长上下文衰减、多专家物理布局与超参数敏感性。对应脚本见 [`src/exp1b_cspd_final.py`](../src/exp1b_cspd_final.py)、[`src/exp3_cspd_acceleration.py`](../src/exp3_cspd_acceleration.py)、[`src/exp6_teacherfree_input_sp.py`](../src/exp6_teacherfree_input_sp.py)、[`src/exp7_context_robust_sp.py`](../src/exp7_context_robust_sp.py)、[`src/exp8_kv_inversion_and_tf_cr_sp.py`](../src/exp8_kv_inversion_and_tf_cr_sp.py)、[`src/exp9_multiseed_cr_grpo_and_composition.py`](../src/exp9_multiseed_cr_grpo_and_composition.py)、[`src/exp9b_postrl_crsp_and_composition.py`](../src/exp9b_postrl_crsp_and_composition.py)、[`src/exp10_long_context_attenuation_and_composition.py`](../src/exp10_long_context_attenuation_and_composition.py)、[`src/exp11_injection_order_ablation.py`](../src/exp11_injection_order_ablation.py)、[`src/exp12_official_cspd_and_eos_upgrade.py`](../src/exp12_official_cspd_and_eos_upgrade.py)、[`src/exp14_crsp_fixes_and_sensitivity.py`](../src/exp14_crsp_fixes_and_sensitivity.py) 与 [`src/exp15_second_backbone_and_sglang_serving.py`](../src/exp15_second_backbone_and_sglang_serving.py)。
 
-### 4.1 7B–35B 单专家能力恢复、四域持续组合与域外通用性
+### 4.1 跨规模单专家恢复、四域持续组合与域外通用性
 
-表 1a 至表 1d 汇总了 256 向量第 0 层软提示在数学推理、代码生成、软件工程与终端交互智能体四类基准（共 23 组 7B–35B 稠密与 MoE 公开模型对）上的单专家能力恢复结果。在 23 组评测中，有 22 组恢复了至少 90% 的强化学习教师增益，15 组达到或超过原教师（多步智能体中 6 组有 5 组超过教师）。在 `GPT-OSS-Swallow-20B` 上的容量对照显示：虚拟词元长度取 2/8/32/256/512 时，恢复率依次为 51.23%、74.11%、90.01%、93.10% 与 87.83%，32 个向量即可捕获九成增益；在相近参数量下，虚拟词元（737k 参数，96.06%）与 5 秩 K/V LoRA（814k 参数，95.72%）表现相当，且训练轨迹混入 31% 错误样本时仍保持 90.54% 的恢复率。
+在 7B–35B 规模的 23 组稠密与 MoE 模型对上（表 2a–2d），仅在冻结主干输入侧挂载少量连续虚拟词元即可恢复绝大多数强化学习专家能力：23 组评测中有 22 组恢复率达到 90% 以上，15 组持平或超越原教师，尤其在多步软件工程与终端智能体任务上表现突出。在 `GPT-OSS-Swallow-20B` 上的容量对照进一步表明，32 个向量即可捕获九成增益，且在相近参数量下与低秩适配器表现相当，对训练集中的错误轨迹亦具有较强容错性。
 
 | 强化学习前基座模型 | 强化学习专家教师 | 参考 | 基座得分 | 教师得分 | 软提示得分 | 恢复率 $`R`$ (%) |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: |
@@ -255,7 +267,7 @@ K(A) = \frac{D_{\text{KL}}(T \Vert B) - D_{\text{KL}}(T \Vert A)}{D_{\text{KL}}(
 | Poro-2-8B-Long-Math-SFT | Poro-2-8B-Long-Math-RL | [[29]](#ref-29) | 68.34 | 72.43 | 73.88 | 135.47 |
 | Klear-Reasoner-8B-SFT | Klear-Reasoner-8B | [[30]](#ref-30) | 62.15 | 65.00 | 66.11 | 139.02 |
 
-**表 1a：数学推理（AIME / MATH / AMC / HMMT）10 组强化学习专家的单专家虚拟词元恢复结果（%）。**
+**表 2a：数学推理（AIME / MATH / AMC / HMMT）10 组强化学习专家的单专家虚拟词元恢复结果（%）。**
 
 | 强化学习前基座模型 | 强化学习专家教师 | 参考 | 基座得分 | 教师得分 | 软提示得分 | 恢复率 $`R`$ (%) |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: |
@@ -267,7 +279,7 @@ K(A) = \frac{D_{\text{KL}}(T \Vert B) - D_{\text{KL}}(T \Vert A)}{D_{\text{KL}}(
 | Qwen3-8B | AReaL-boba-2-8B-Open | [[31]](#ref-31) | 58.54 | 62.20 | 62.96 | 120.83 |
 | OLMo-3-7B-Instruct-DPO | OLMo-3-7B-Instruct | [[25]](#ref-25) | 28.50 | 34.10 | 36.54 | 143.44 |
 
-**表 1b：代码生成（LiveCodeBench）7 组强化学习专家的单专家虚拟词元恢复结果（%）。**
+**表 2b：代码生成（LiveCodeBench）7 组强化学习专家的单专家虚拟词元恢复结果（%）。**
 
 | 强化学习前基座模型 | 强化学习专家教师 | 参考 | 基座得分 | 教师得分 | 软提示得分 | 恢复率 $`R`$ (%) |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: |
@@ -276,16 +288,16 @@ K(A) = \frac{D_{\text{KL}}(T \Vert B) - D_{\text{KL}}(T \Vert A)}{D_{\text{KL}}(
 | Qwen3.5-35B-A3B | Lego-RL-35B-A3B | [[34]](#ref-34) | 64.00 | 70.40 | 72.25 | 128.91 |
 | SWE-Gym-OpenHands-7B | SkyRL-Agent-7b-v0 | [[35]](#ref-35) | 11.40 | 12.80 | 13.60 | 157.14 |
 
-**表 1c：软件工程智能体（SWE-bench Verified，500 任务）4 组强化学习专家的单专家虚拟词元恢复结果（%）。**
+**表 2c：软件工程智能体（SWE-bench Verified，500 任务）4 组强化学习专家的单专家虚拟词元恢复结果（%）。**
 
 | 强化学习前基座模型 | 强化学习专家教师 | 参考 | 基座得分 | 教师得分 | 软提示得分 | 恢复率 $`R`$ (%) |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: |
 | Qwen3.5-9B | TMax-9B | [[36]](#ref-36) | 20.22 | 28.09 | 29.96 | 123.81 |
 | Qwen3.6-27B | TMax-27B | [[36]](#ref-36) | 43.45 | 46.07 | 48.69 | 200.00 |
 
-**表 1d：终端交互智能体（Terminal-Bench 2.1，89 任务）2 组强化学习专家的单专家虚拟词元恢复结果（%）。**
+**表 2d：终端交互智能体（Terminal-Bench 2.1，89 任务）2 组强化学习专家的单专家虚拟词元恢复结果（%）。**
 
-在 `M2RL-SFT` 四域多专家组合基准上（表 2，M、C、S、I 分别代表数学、代码、科学与指令遵循模块），独立蒸馏后的四域软提示直接拼接（`MCSI`）将基座均值由 50.41% 提至 **67.83%**（恢复率 **107.5%**），与全模型联合重训的 MOPD（67.79%）持平，并超过全部权重合并与 LoRA 合并基线（65.50%–67.47%）；完全反转顺序（`ISCM`）仍达 **67.72%**（差值仅 **0.11 个百分点**，下记为 pp），且在 GPQA-Diamond 上产生 +8.53 pp 的跨领域协同增益。
+在 `M2RL-SFT` 四域组合基准上（表 3，M、C、S、I 依次表示数学、代码、科学与指令遵循模块），独立蒸馏的四域虚拟词元直接拼接即可追平全模型联合重训的 MOPD，并优于全部权重合并与 LoRA 合并基线；即使将拼接顺序完全反转（`MCSI` 与 `ISCM`），四域均值波动亦微乎其微，且在科学推理上呈现跨领域正向协同。相比之下，撤去前缀鲁棒训练会削弱组合效果，说明前缀随机化是起点多专家兼容的重要前提。
 
 | 适配方法 | 表示空间 | AIME24 | LiveCodeBench v5 | GPQA-Diamond | IFBench | 四域均值 | 恢复率 (%) |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -300,19 +312,17 @@ K(A) = \frac{D_{\text{KL}}(T \Vert B) - D_{\text{KL}}(T \Vert A)}{D_{\text{KL}}(
 | 前缀鲁棒 `CSPD`（Muon，ISCM） | 输入虚拟词元 | 79.90 | 65.72 | **57.92** | 67.33 | 67.72 | 106.8 |
 | **前缀鲁棒 `CSPD`（Muon，MCSI）** | **输入虚拟词元** | 80.47 | 64.67 | 57.77 | 68.42 | **67.83** | **107.5** |
 
-**表 2：`M2RL-SFT` 四领域多专家组合与权重合并、LoRA 整合及消融基线对比（%）。**
+**表 3：`M2RL-SFT` 四领域多专家组合与权重合并、LoRA 整合基线对比（%）。**
 
-持续扩展与留一移除实验（图 2、图 3）进一步验证了模块化自由增删特性：按指令、科学、代码、数学依次前置拼接使四域均值单调上升（50.4 → 61.0 → 61.7 → 63.7 → 67.8%），改为后置追加（I → IS → ISC → ISCM）同样单调上升（50.41 → 60.99 → 62.29 → 63.58 → 67.72%）；在 `MCSI` 或 `ISCM` 上逐一移除任一模块均使对应领域下降（`ISCM` 留一移除 M/C/S/I 依次变化 -4.14/-0.25/-0.47/-3.30 pp）。相比之下，渐进提示训练 [[37]](#ref-37) 会削弱最早加入的指令遵循能力（IFBench 降至 50.9%–61.4%），而 TIES 权重合并在仅合并指令遵循专家时即令代码得分由 58.61% 跌至 52.69%。
+在持续扩展与留一移除评测中（图 2、图 3），独立模块无论按前置拼接还是后置追加均带来单调上升的整体收益，且移除任一模块仅削弱对应能力，无需重训其余专家；相比之下，渐进软提示训练 [[37]](#ref-37) 会削弱早期加入的指令遵循能力，而 TIES 权重合并在仅并入单领域时即引起代码性能倒退。此外，冻结主干权重使四域虚拟词元在六项域外通用基准上取得最高均值（表 4），避免了全参数重训带来的域外折损；在单卡 B200 的高并发推理评测中（图 4），虚拟词元不改动解码层计算，32 并发下吞吐几乎与无适配器原模型持平，达到 4 秩 LoRA 的 2.40 倍，同时对投机解码接受长度影响轻微 [[38]](#ref-38)[[39]](#ref-39)。
 
 ![图 2：独立虚拟词元模块的持续增量添加轨迹与留一移除跨领域贡献矩阵](figures/pfig02_cspd_continual_and_loo.png)
 
-**图 2：持续添加与留一移除实验。** **(a)** 独立模块依次前置拼接使四域均值单调升至 67.8%，无需重训已有模块；**(b)** 从 `MCSI` 逐一移除模块后的得分变化（pp），各模块均贡献正向增益。
+**图 2：持续添加与留一移除实验。** **(a)** 独立模块依次拼接使四域均值单调上升，无需重训已有模块；**(b)** 从 `MCSI` 逐一移除模块后的得分变化，验证各模块的正向贡献。
 
 ![图 3：独立模块训练、渐进软提示训练与专家 TIES 权重合并的逐域持续扩展对比](figures/pfig03_cspd_progressive_vs_ties.png)
 
-**图 3：独立模块、渐进软提示与 TIES 权重合并的持续扩展对比。** 独立模块在各阶段均值均优于两种替代路线，并避免了 TIES 在代码任务上的遗忘。
-
-由于冻结了全部主干权重，四域虚拟词元组合在六个域外通用基准上取得最高均值 **56.6%**（表 3，高出 MOPD +3.1 pp），在 TruthfulQA 上几乎无损（-0.4，对比 MOPD 为 -3.6）。在单卡 B200 推理吞吐评测中（SGLang，BF16 `GPT-OSS-20B`，每并发请求挂载不同适配器，图 4），虚拟词元仅增加少量预填充词元而不改动解码线性层，在 32 并发下输出吞吐保持在无适配器原模型 0.8% 以内（715.4 vs. 721.3 tokens/s），达到 4 秩 LoRA（298.5 tokens/s）的 **2.40 倍**，P95 首词元延迟降低 **2.27 倍**（17.26 vs. 39.21 s），且对投机解码草稿接受长度影响微弱（EAGLE-3 [[38]](#ref-38) -2.6%，DFlash [[39]](#ref-39) -4.7%）。
+**图 3：持续扩展对比。** 独立模块在各阶段均优于渐进软提示与 TIES 权重合并，且避免后者在代码任务上的遗忘。
 
 | 方法 | XSTest | TruthfulQA | BFCL | TriviaQA | BBEH | FinQA | 六基准均值 |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -321,17 +331,15 @@ K(A) = \frac{D_{\text{KL}}(T \Vert B) - D_{\text{KL}}(T \Vert A)}{D_{\text{KL}}(
 | LoRA 蒸馏 + TA（$`\lambda=0.5`$） | 85.1 | 63.8 | 47.5 | 32.7 | 23.0 | 70.9 | 53.8 |
 | **四域虚拟词元拼接（MCSI）** | **88.2** (+7.8) | 64.2 (-0.4) | **55.6** (+8.0) | 33.5 (+2.0) | **25.8** (+14.7) | **72.5** (+6.2) | **56.6** (+6.4) |
 
-**表 3：六个域外通用基准得分对比（%，括号内为相对冻结基座变化量）。**
+**表 4：六个域外通用基准得分对比（%，括号内为相对冻结基座的变化量）。**
 
 ![图 4：单卡 B200 上每请求独立适配器的并发输出吞吐与 P95 首词元延迟对比](figures/pfig04_cspd_serving_efficiency.png)
 
-**图 4：单卡 B200（SGLang）上每请求独立适配器的并发服务性能。** 在 1 至 32 并发下，256 向量虚拟词元吞吐始终处于原模型 $`\pm 1.5\%`$ 范围内；32 并发时吞吐达 4 秩 LoRA 的 2.40 倍，P95 首词元延迟降低 2.27 倍。
+**图 4：单卡 B200（SGLang）每请求独立适配器并发服务性能。** 虚拟词元吞吐维持在无适配器原模型近旁，32 并发下吞吐与延迟均明显优于 4 秩 LoRA。
 
-### 4.2 跨模型架构与参数规模泛化验证
+### 4.2 跨架构泛化与真实多租户前缀缓存服务
 
-为验证 `U-CRSP` 的全部核心结论并非局限于 4B 规模的 Qwen3 共享词嵌入架构，我们在两套结构迥异的跨代主干上开展了端到端复验：
-
-1. **7.62B 非共享词嵌入架构（`Eurus-2-7B-SFT → Eurus-2-7B-PRIME` [[27]](#ref-27)，28 层，$`d=3584`$，`tie_word_embeddings=False`）**：表 4 与图 5(a)–(b) 给出了其在 `MATH-500` 六槽位与 $`0 \to 4096`$ 非重复长上下文下的完整结果（[`src/exp15_second_backbone_and_sglang_serving.py`](../src/exp15_second_backbone_and_sglang_serving.py)）。主方案直通 `CRSP` 与参数量减半、无需原教师的算法 1（$`L=64`$，22.9 万参数）将六槽非起点均值提升至 **+59.17%** 与 **+56.73%**，算法 1 将跨位置漂移降低 **3.72 倍**至 **0.0125 nats**；在 4096 词元长上下文同权重对照中，固定于起点的前缀鲁棒 `CSPD`（**-9.83%**）与同权重起点 `CRSP`（**-12.34%**）双双退化为负增益，而滑动挂载于 `pre_query` 的算法 1 维持全方法最高的 **+29.51%**（领先起点 `CSPD` **+39.34 pp**），与固定起点 `KV-PD`（+25.39%，相同 45.9 万参数下较输入软提示提速 1.69 倍）构成一致的双长程稳定路径。该架构在 `HeliosPay v4.2` 上同样复现了规则与常量的清晰分工（基座 0.0%，仅 `Micro-RAG` 承担 0.0% 规则与 **91.67%** 事实，短预算 `KV-PD` 将规则由 0.0% 提至 12.5%、配合 `Micro-RAG` 事实保持 91.7%）。
+在近两倍规模、采用非共享词嵌入结构的 `Eurus-2-7B-PRIME` 模型对上（表 5 与图 5(a)–(b)），`CRSP` 的全部核心规律均获一致复现：直通 `CRSP` 与参数减半、无需原教师的算法 1 在全部六类槽位保持显著正向增益，并将跨位置漂移大幅压低；在 4096 词元长上下文的同权重对照中，固定于起点的前缀鲁棒 `CSPD` 与起点 `CRSP` 均退化为负增益，而滑动至 `pre_query` 的算法 1 维持全表最高增益，与固定起点 `KV-PD` 共同构成跨架构成立的双长程稳定路径。
 
 | 7.62B 跨架构模型（`Eurus-2-7B-PRIME`，MATH-500） | 参数量 / 耗时 | 起点 (%) | 系统后 (%) | 查询前 (%) | 检索后 (%) | 查询后 (%) | 长偏移 (%) | 非起点均值 / 漂移 ↓ | 长上下文 $`0 \to 1\text{k} \to 2\text{k} \to 4\text{k}`$ (%) |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -341,66 +349,35 @@ K(A) = \frac{D_{\text{KL}}(T \Vert B) - D_{\text{KL}}(T \Vert A)}{D_{\text{KL}}(
 | **直通 `CRSP`（$`L=128`$，同权重起点 / 查询前）** | 459k / 467 s | +45.87 | +58.00 | **+64.36** | **+67.19** | **+54.59** | +51.70 | **+59.17** / 0.0189 | 起点：+45.9→+20.2→+12.2→**-12.3** ‖ 查询前：+44.9→**+58.7**→**+56.1**→**+9.2** |
 | **算法 1 键值逆向 `CRSP`（$`L=64`$，查询前）** | **229k** / 430 s | +44.21 | +54.91 | +61.39 | +62.64 | +52.98 | **+51.73** | +56.73 / **0.0125** | +43.7 → **+58.1** → **+55.1** → **+29.5** |
 
-**表 4：7.62B 非共享词嵌入架构（`Eurus-2-7B-SFT → Eurus-2-7B-PRIME`）上的六槽位与 $`0 \to 4096`$ 长上下文泛化验证。**
+**表 5：7.62B 非共享词嵌入架构（`Eurus-2-7B-SFT → Eurus-2-7B-PRIME`）的六槽位与长上下文泛化验证。**
 
-2. **3.09B 原生 FP16 跨架构事实记忆验证（`Qwen2.5-3B-Instruct`，36 层，$`d=2048`$，`qwen2` 架构）**：表 5 展示了其在 `HeliosPay` 未见改写事实与 24 道域外题上的完整跨架构结果（[`src/exp16_model_agnostic_fact_compression.py`](../src/exp16_model_agnostic_fact_compression.py) 与 [`src/exp16b_converged_universal_eval.py`](../src/exp16b_converged_universal_eval.py)）。无需任何针对模型结构的修改，主方案 **`Atomic-PreQuery`（27.2 词元）** 在 `L=0` 与 `L=4096` 上分别达到 **91.67%** 与 **100.00%**（`Top-2` 双长度全 **100.00%**），全面超越 186 词元完整卡片（83.33% / 91.67%）与 146 词元符号卡片（50.0% / 75.0%）；0 输入词元回退方案 **`QD-kNN-FactMem`** 在 3.47 秒免梯度建库后，于 `L=0` 与 `L=4096` 均稳定保持 **50.00%**（`sim0=0.924` 完全不变，衰减 **0.0 pp**，较普通 `kNN-FactMem` 在 4096 词元处的 16.67% 提升 **3.0 倍**），且在 24 道域外题上实现 **95.83%** 拒答率与 **0.0%** 误触发率。同时，第 0 层分簇 `Fact-CRSP`（$`L=8`$）在该架构上同样为 0.0%，印证了连续瓶颈的跨架构普遍性。
+工程部署验证（表 6 与图 5(c)，单元测试见 [`tests/test_alignment_and_core.py`](../tests/test_alignment_and_core.py) 与 [`tests/test_universal_crsp.py`](../tests/test_universal_crsp.py)）进一步证实了滑动槽位的系统收益：回复位置词表投影在 4096 词元训练下无损节省近 3 GB 单样本峰值显存；派生 `safetensors` 虚拟词元导出在起点与查询后均与嵌入前向严格数值等价；在共享词嵌入主干上对虚拟词元位施加 $`-10^9`$ 偏置彻底杜绝了高幅值虚拟词元被意外采样的风险。更重要的是，在真实 `vLLM 0.34.0` 多租户前缀缓存扩展测试中，随着并发租户数增至 16–32，固定起点方案因索引 0 处分叉触发缓存池频繁淘汰，命中率跌至 0%，而滑动槽位 `CRSP` 使全部租户复用同一份 4096 词元前缀缓存，稳态命中率保持 **99.64%**，首词元延迟降低约 **16 倍**，批处理输出吞吐提升 **9 至 13.5 倍**。
 
-| `Qwen2.5-3B-Instruct` 跨架构事实记忆方法 | 注入文本 / 虚拟词元 | $`L_{\text{ctx}}=0`$ 事实准确率 (%) | $`L_{\text{ctx}}=4096`$ 事实准确率 (%) | 0 → 4096 衰减 (pp) | 域外拒答 / 误触发率 (%) |
-| :--- | :---: | :---: | :---: | :---: | :---: |
-| 冻结基座（未见性校验） | 0 / 0 | 0.00 | 0.00 | — | — |
-| 完整常量卡片 `Micro-RAG`（`pre_query`） | 186.0 / 0 | 83.33 | 91.67 | +8.34 | — |
-| 符号缩写卡片 `Symbolic Card`（`pre_query`） | 146.0 / 0 | 50.00 | 75.00 | +25.00 | — |
-| 第 0 层分簇 `Fact-CRSP Bank`（$`L=8`$） | 0 / 8 | 0.00 | 0.00 | — | — |
-| 普通 `kNN-FactMem`（裸查询键，0 梯度） | 0 / 0 | 50.00 | **16.67** | **-33.33** | — |
-| **收敛回退：`QD-kNN-FactMem`（解耦 + 第 0 步门控）** | **0 / 0** | **50.00** | **50.00** | **0.00** | **95.83 / 0.0** |
-| **收敛主方案：`Atomic-Top1`（`pre_query`，免训练）** | **27.2 / 0** | **91.67** | **100.00** | **+8.33** | — |
-| **收敛主方案：`Atomic-Top2`（`pre_query`，免训练）** | **53.6 / 0** | **100.00** | **100.00** | **0.00** | — |
-
-**表 5：`Qwen2.5-3B-Instruct`（`qwen2` 架构原生 FP16）上的跨架构事实记忆与 `QD-kNN-FactMem` 长上下文验证。**
-
-### 4.3 训练显存优化、虚拟词元导出与实时 vLLM 多租户前缀缓存实测
-
-表 6 与图 5(c) 总结了 `U-CRSP` 核心工程组件在训练显存优化、非侵入虚拟词元导出、输出屏蔽安全性及真实推理引擎 `vLLM 0.34.0`（单卡 L4，开启 `enable_prefix_caching=True`，KV 池容量 61,952 词元）多租户前缀缓存上的实测结果（契约测试见 [`tests/test_alignment_and_core.py`](../tests/test_alignment_and_core.py) 与 [`tests/test_universal_crsp.py`](../tests/test_universal_crsp.py)）：
-
-1. **回复位置输出投影**：在 $`L_{\text{ctx}}=4096`$ 时单样本即节省 **2949.4 MB** 峰值显存（12669.2 → 9719.8 MB），且与全序列词表投影的最大输出 logit 绝对差为 **0.000000**。
-2. **虚拟词元导出与解码输出屏蔽**：导出至 `safetensors` 后在起点与查询后槽位均与直接嵌入前向严格数值等价（最大 logit 差 0.000000）。但在 `Qwen3` 共享词嵌入主干上，高幅值参考虚拟词元行的输出 logit 可高达 **408.0–524.0**（远超真实词表峰值 31.88），仅设 `-100` 偏置无法抑制采样；将全部 395 个非合法词元位设 `logit_bias=-1e9` 后，vLLM 全部真实生成请求的虚拟词元泄漏数降至 **0**。
-3. **实时 vLLM 多租户前缀缓存扩展（4096 词元共享前缀，$`N \in \lbrace 4, 16, 24, 32\rbrace`$ 并发租户轮询）**：当租户数较少（$`N=4`$，缓存尚未溢出）时，滑动槽位凭借免除冷启动重复预填充将总命中率由 87.5% 提至 **95.4%**；一旦租户数增至 $`N=16/24/32`$，固定起点 `CSPD` 因索引 0 分叉令每租户独占副本超出 61,952 词元缓存池，稳态前缀命中率骤降至 **0.0%**，首词元延迟升至 **724.0–745.2 ms**（P95 达 733.7–761.6 ms），批输出吞吐停滞在 **34.4–35.8 tokens/s**；而 `U-CRSP` 滑动槽位令所有租户复用同一份 4096 词元前置 KV 缓存，在 $`N=16/24/32`$ 全区间保持 **99.64%** 稳态命中率、**45.4–46.0 ms** 首词元延迟（提速 **16.0×–16.3×**），批吞吐线性升至 **310.7 / 393.5 / 470.1 tokens/s**（加速 **9.03× / 10.99× / 13.47×**）。
-
-| 训练与服务化部署验证项目 | 实测关键指标 | 验证结论 |
+| 训练与服务化部署验证项目 | 实测关键指标 | 结论 |
 | :--- | :--- | :--- |
-| 回复位置词表投影（$`L_{\text{ctx}}=512/2048/4096`$） | 峰值显存 8833→8677 / 10498→9001 / 12669→**9720 MB**（单样本省 **2949.4 MB**）；提速 2.57× / 1.06× / 1.05× | 全长度最大输出 logit 绝对差为 **0.000000** |
-| 虚拟词元 `safetensors` 导出（151936 → 152256） | 起点与查询后槽位相对嵌入前向的最大输出 logit 差均为 **0.000000** | 无需改动标准词元 ID 推理引擎 |
-| 共享词嵌入输出屏蔽（vLLM 实测） | 真实词表峰值 **31.88/35.50** vs. 虚拟行 **408.0/524.0**；对 395 非词表位设 `logit_bias=-1e9` | 全部真实请求虚拟词元泄漏数为 **0** |
-| 实时 vLLM 多租户前缀缓存（$`N=4`$，2k/4k 前缀） | 固定起点总命中率 87.1% / 87.5%，吞吐 608 / 480 tok/s；滑动 `CRSP` **93.9% / 95.4%**，吞吐 **616 / 491 tok/s** | 缓存未满时免除多租户冷启动重算 |
-| **实时 vLLM 多租户扩展（$`N=16/24/32`$，4k 前缀）** | 固定起点命中率 **0.0%**，TTFT **724/739/745 ms**，吞吐 **34.4/35.8/34.9 tok/s**；滑动 `CRSP` **99.64%**，TTFT **45.4/45.4/46.0 ms**，吞吐 **310.7/393.5/470.1 tok/s** | 首词元延迟降低 **16.0×–16.3×**，吞吐提升 **9.0×–13.5×** |
+| 回复位置词表投影（$`L_{\text{ctx}}=512/2048/4096`$） | 峰值显存 8833→8677 / 10498→9001 / 12669→**9720 MB**（单样本省 **2949.4 MB**） | 全长度最大输出 logit 绝对差为 **0.000000** |
+| 虚拟词元 `safetensors` 导出（151936 → 152256） | 起点与查询后槽位相对嵌入前向最大 logit 差均为 **0.000000** | 免改动兼容标准词元 ID 推理引擎 |
+| 共享词嵌入输出屏蔽（vLLM 实测） | 真实词表峰值 **31.88/35.50** vs. 虚拟行 **408.0/524.0**；395 位设 `logit_bias=-1e9` | 真实生成中虚拟词元泄漏数为 **0** |
+| 实时 vLLM 多租户前缀缓存（$`N=4`$，2k/4k 前缀） | 固定起点命中率 87.1% / 87.5%，吞吐 608 / 480 tok/s；滑动 `CRSP` **93.9% / 95.4%**，吞吐 **616 / 491 tok/s** | 缓存未满时免除冷启动重复预填充 |
+| **实时 vLLM 多租户扩展（$`N=16/24/32`$，4k 前缀）** | 固定起点命中率 **0.0%**，TTFT **724/739/745 ms**，吞吐 **34.4/35.8/34.9 tok/s**；滑动 `CRSP` **99.64%**，TTFT **45.4/45.4/46.0 ms**，吞吐 **310.7/393.5/470.1 tok/s** | 首词元延迟降 **16.0×–16.3×**，吞吐升 **9.0×–13.5×** |
 
-**表 6：回复位置输出投影、虚拟词元导出、输出屏蔽安全性与实时 vLLM 0.34.0 多租户前缀缓存扩展实测。**
+**表 6：训练显存优化、虚拟词元导出、输出屏蔽与实时 vLLM 0.34.0 多租户前缀缓存实测。**
 
 ![图 5：7.62B 非共享词嵌入跨架构验证与真实 vLLM 0.34.0 多租户前缀缓存扩展实测](figures/pfig16_second_backbone_and_vllm_serving.png)
 
-**图 5：跨架构泛化与实时 vLLM 多租户前缀缓存验证。** **(a)** `Eurus-2-7B-PRIME` 六槽位对比显示直通 `CRSP` 与算法 1 全面提升非起点增益并大幅降低漂移；**(b)** 4096 词元同权重对照再次分离距离退化，查询前算法 1（+29.5%）与 `KV-PD`（+25.4%）保持稳健而起点 `CSPD` 退化至 -9.8%；**(c)** 真实 vLLM（0.34.0）在 16–32 并发租户下，滑动 `CRSP` 维持 99.64% 前缀命中率，首词元延迟提速 16.0×–16.3×、吞吐提速 9.0×–13.5×。
+**图 5：跨架构泛化与真实 vLLM 多租户前缀缓存验证。** **(a)** `Eurus-2-7B-PRIME` 六槽位增益与漂移对比；**(b)** 4096 词元同权重对照分离位置距离衰减；**(c)** 真实 vLLM（0.34.0）在 16–32 多租户下的缓存命中率与延迟扩展对比。
 
----
+### 4.3 组件消融：作用机理、表示深度与离线构造路径
 
-## 5. 组件消融与替代方案对比（一）：表示空间、构造路径、长上下文槽位与组合布局
+#### 响应侧直接注意力机理与 `KV-PD` 代理加速
 
-本节针对 `U-CRSP` 的组件一与组件二（第 2.2–2.3 节），在冻结 36 层 `M2RL-SFT` 主干上逐一开展受控消融与替代方案对比，检验参数化深度、离线构造路径、长上下文衰减机理、多专家物理布局与超参数敏感性。相关脚本见 [`src/exp1b_cspd_final.py`](../src/exp1b_cspd_final.py)、[`src/exp3_cspd_acceleration.py`](../src/exp3_cspd_acceleration.py)、[`src/exp6_teacherfree_input_sp.py`](../src/exp6_teacherfree_input_sp.py)、[`src/exp7_context_robust_sp.py`](../src/exp7_context_robust_sp.py)、[`src/exp8_kv_inversion_and_tf_cr_sp.py`](../src/exp8_kv_inversion_and_tf_cr_sp.py)、[`src/exp9_multiseed_cr_grpo_and_composition.py`](../src/exp9_multiseed_cr_grpo_and_composition.py)、[`src/exp9b_postrl_crsp_and_composition.py`](../src/exp9b_postrl_crsp_and_composition.py)、[`src/exp10_long_context_attenuation_and_composition.py`](../src/exp10_long_context_attenuation_and_composition.py)、[`src/exp11_injection_order_ablation.py`](../src/exp11_injection_order_ablation.py)、[`src/exp12_official_cspd_and_eos_upgrade.py`](../src/exp12_official_cspd_and_eos_upgrade.py) 与 [`src/exp14_crsp_fixes_and_sensitivity.py`](../src/exp14_crsp_fixes_and_sensitivity.py)。
-
-### 5.1 作用机理、参数深度与离线构造路径对比
-
-#### 响应侧直接注意力机理与输入空间训练瓶颈
-
-跨 20B 数学与 4B 指令遵循的机理分析（图 6）揭示了虚拟词元生效的三项规律：（1）学习得到的连续向量并非可读自然语言词元，84%–100% 的向量仍以初始词元为最近邻，但中位余弦相似度降至 0.16–0.34；（2）其输出分布校准幅度远超等价自然语言提示（20B 缩减 86.8% KL，显式指令 $`\le 2.1\%`$；4B 提升 +37.01%，显式指令为负增益），主要通过提高 `?`、`But`、`Check` 等反思核查词概率并压低 `.\n\n`、`Thus` 等过早总结词概率来引导推理步调；（3）因果注意力掩码消融证实，**外部连续模块主要通过回复生成阶段的响应侧直接注意力发挥作用**——仅允许回复词元关注软提示（Response only）即可在 20B 与 4B 上分别保留 **80%** 与 **70.0%** 的改善，而阻断回复侧注意力（Input only）分别跌至 33% 与 0.84%。
+跨 20B 数学与 4B 指令遵循的机理分析（图 6）表明，外部虚拟词元并非等价于自然语言提示——其校准幅度远超显式文本指令，核心机制在于于回复生成阶段调控反思核查词与过早终止词的概率分布；因果注意力掩码消融进一步证实，仅开放回复侧对模块的直接注意力即可保留 70%–80% 的完整收益，说明模块主要经由各层响应侧直接注意力发挥作用。
 
 ![图 6：虚拟词元内部作用机理分析——与显式自然语言指令对照、词元概率偏移及因果注意力路径消融](figures/pfig05_cspd_mechanistic_analysis.png)
 
-**图 6：虚拟词元的作用机理分析。** **(a)** 连续虚拟词元与显式自然语言指令的分布对齐增益 $`G`$；**(b)** 20B 数学轨迹中概率变化最大的前 4 类词元；**(c)** 因果注意力掩码消融下的路径增益保留率 $`K`$，表明绝大部分收益源于响应侧直接注意力。
+**图 6：虚拟词元的作用机理分析。** **(a)** 连续模块与显式自然语言指令的分布对齐增益对比；**(b)** 20B 数学轨迹中概率变化最显著词元；**(c)** 因果注意力掩码消融显示收益主要来自响应侧直接注意力。
 
-直接经全部 36 层反向传播训练第 0 层输入软提示存在明显瓶颈：在单卡 A100 上仅 45 步即耗时约 196 秒，且短预算下对初始化（任务指令 +34.59%、随机词表 +26.66%、高斯 +7.45%）与截断长度（256 词元截断降至 -57.63%）高度敏感；60 步双域对照中，前缀鲁棒训练虽将顺序差降低 **3.57 倍**（20.05 → 5.61 pp），但短预算无裁剪 Muon（RMS 0.1380，有效秩 242.4）会引发双域负干扰，须改用低幅值 AdamW（RMS 0.0463）才能维持双域正向效果（`IFBench` $`N=40`$ 达 47.50%）。全量 200 步参考 Muon 软提示（8,000–14,000 条轨迹）的全局 RMS 达 0.3693–0.4134（数学 0.4044、代码 0.4134、科学 0.3750、指令遵循 0.3693，有效秩 246.2–251.1），说明仅在大规模前缀鲁棒数据下才能在短上下文起点支撑高幅值拼接。
-
-#### 逐层键值代理（`KV-PD`）相对第 0 层直训的效率优势
-
-受响应侧直接注意力机理启发，将可训练参数前移至全部 36 层 GQA 键值缓存并采用真实文本前向缓存初始化（初始各层 RMS 位于 2.46–2.58；每虚拟键值词元含 73,728 参数）可显著加快蒸馏收敛（表 7 与图 7）。在统一 45 步预算下，参数量更小的 `KV-PD`（$`L_{\text{kv}}=8`$，590k 参数）仅需 **72.3 秒**便达到 **$`G_{\text{IF}}=+65.46\%`$**，较最优输入软提示基线（196.7 秒，+34.59%）提速 **2.71 倍**、对齐增益提升 **1.89 倍**；第 2 步（3.3 秒）即已达 +26.08%，接近随机词表输入软提示 195.8 秒终值。数学域上 `KV-PD` 在 81.6 秒内达 $`G_{\text{Math}}=+28.01\%`$，而输入软提示 205.5 秒后仅 +1.11%。直接拼接独立训练的数学与指令遵循 `KV-PD`（$`L_{\text{kv}}=16`$，图 7(b)）时，正反序均值分别为 +19.84% 与 +19.96%（顺序差仅 **0.12 pp**），`IFBench`（$`N=32`$）完成准确率达 88.24%（高于输入拼接的 61.90%）。引入完整轨迹过滤后（避免 512 词元截断破坏 `</think>` 与 EOS 信号），第 5.3 节表 16 与图 11(c) 进一步表明 `KV-PD` 六项端到端基准均值由 50.52% 升至 **59.55%（+9.03 pp）**，总完成率从 66.1% 升至 **72.8%**。
+直接跨全部网络层反向传播训练第 0 层输入软提示耗时高且对初始化与截断敏感；短预算下无范数裁剪的 Muon 优化器易因幅值过高（RMS 0.138）引发双域负干扰，唯有大样本全量训练才能在短上下文起点支撑高幅值（RMS 0.37–0.41）拼接。受响应侧注意力机理启发，采用真实文本前向缓存初始化的逐层 `KV-PD` 让每层直接接收本层一阶梯度：在统一 45 步预算下（表 7 与图 7），更小参数量的 `KV-PD` 较最优输入软提示提速 **2.71 倍**且对齐增益提高 **1.89 倍**，双专家拼接正反序几乎完全对称（差值仅 0.12 pp）。这使其成为算法 1 理想的离线中间代理。
 
 | 方法与配置（45 步更新，单卡 A100） | 参数量 | 峰值显存 (GB) | 耗时 (s) | 第 2 步 $`G_{\text{IF}}`$ (%) | 第 10 步 $`G_{\text{IF}}`$ (%) | 最终 $`G_{\text{IF}}`$ (%) | 最终 $`G_{\text{Math}}`$ (%) |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -410,15 +387,15 @@ K(A) = \frac{D_{\text{KL}}(T \Vert B) - D_{\text{KL}}(T \Vert A)}{D_{\text{KL}}(
 | **`KV-PD`（$`L_{\text{kv}}=8`$，AdamW）** | **589,824** | 16.84 | **72.3** | **+26.08** (3.3 s) | **+46.06** | **+65.46** | — |
 | **`KV-PD`（$`L_{\text{kv}}=16`$，AdamW）** | 1,179,648 | 16.89 | **72.5** | +24.33 (3.3 s) | +31.25 | +59.68 | **+28.01** (81.6 s) |
 
-**表 7：统一 45 步预算下逐层 `KV-PD` 与第 0 层输入软提示的训练效率及留出分布对齐对比。**
+**表 7：统一 45 步预算下逐层 `KV-PD` 与第 0 层输入软提示的训练效率与对齐增益对比。**
 
 ![图 7：KV-PD 与输入空间软提示的收敛效率及双专家拼接顺序稳定性对比](figures/pfig06_kvpd_efficiency_and_composition.png)
 
-**图 7：`KV-PD` 的训练提速与双专家顺序稳定性。** **(a)** 45 步内 `KV-PD` 相对最优输入软提示提速 2.71×、对齐增益提高 1.89×；**(b)** 双专家直接拼接在双域维持正增益，正反顺序差仅 0.12 pp。
+**图 7：`KV-PD` 代理的收敛提速与双专家顺序稳定性。** **(a)** 同预算下 `KV-PD` 收敛速度与最终增益均明显高于输入软提示；**(b)** 双专家直接拼接具备高度顺序对称性。
 
-#### 六槽位鲁棒性与纯输出分布逆向蒸馏（算法 1）消融
+#### 六槽位鲁棒性、算法 1 逆向方式对比与算法 2 稳定性消融
 
-`KV-PD` 虽在起点表现高效，但受旋转位置编码绑定无法滑动至任意槽位。表 8 与图 8 在全部六类语义槽位上系统对比了起点软提示、全量 200 步参考 `CSPD`、直通 `CRSP` 以及三类从 `KV-PD` 逆向构造 `CRSP` 的路线（范数上限 $`\rho_{\max}`$ 对 $`L=256/64`$ 程序性模块与 $`L=128`$ 文档模块分别取 0.038、0.047 与 0.14；$`\lambda_{\text{null}}`$ 对指令、数学与文档分别取 0.20、0.35 与 0.85）：
+表 8 与图 8 对比了六类语义槽位上不同构造与逆向策略的表现。首先，即便全量 200 步训练的参考 `CSPD` 在查询后与长偏移槽位仍严重失效（图 11(a)），证实该退化源自因果顺序与语境失配而非训练不足；经多槽随机化与 $`\mathcal{L}_{\text{inv}}`$ 约束的 `CRSP` 则在全部六类槽位维持正向增益并大幅降低漂移。其次，从 `KV-PD` 逆向构造 `CRSP` 时，直接做逐层键值最小二乘几何拟合（式 (8)）因第 0 层可达流形受限而彻底失效，额外加入中间层隐状态对齐（$`\lambda_{\text{feat}} \gt 0`$）亦会在全部槽位一致降点；唯有**仅对齐最终输出分布的算法 1（$`\lambda_{\text{feat}}=0`$）**在无需原教师的条件下接近直通 `CRSP` 并取得全表最低跨位置漂移。
 
 | 方法配置（六槽位同语境对齐增益 $`G_{\text{ctx}}`$） | 起点 (%) | 系统后 (%) | 查询前 (%) | 检索后 (%) | 查询后 (%) | 长偏移 (%) | 非起点均值 (%) | 漂移 $`D_{\text{drift}}`$ ↓ | 末层余弦（查询前/检索后/查询后） |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -429,21 +406,17 @@ K(A) = \frac{D_{\text{KL}}(T \Vert B) - D_{\text{KL}}(T \Vert A)}{D_{\text{KL}}(
 | 多槽随机化软提示（无 $`\mathcal{L}_{\text{inv}}`$，$`L=256`$） | +26.91 | +33.78 | +36.31 | **+46.42** | +20.01 | **+42.39** | **+35.78** | 0.0786 | 0.921 / 0.926 / 0.919 |
 | **直通 `CRSP`（含 $`\mathcal{L}_{\text{inv}}`$，$`L=256/64`$）** | +25.19 / +26.58 | +32.08 / +30.61 | **+37.06** / +32.83 | +45.40 / +41.08 | +19.32 / **+20.63** | +41.99 / +38.02 | +35.17 / +32.63 | 0.0778 / 0.0900 | **0.938 / 0.948 / 0.941** |
 | 前置 `KV-PD`（$`L_{\text{kv}}=16`$，固定起点） | +37.99 | +36.25 | +28.47 | +28.88 | +28.47 | +27.34 | +29.88 | — | — |
-| 消融：无数据 / 语境几何拟合（式 (10)） | -4.98 / -8.01 | +1.57 / +2.04 | -6.95 / -1.11 | -4.29 / +9.16 | -6.96 / -7.57 | -3.61 / +8.30 | -4.05 / +2.16 | 0.1803 / 0.1418 | 0.782 / 0.723 / 0.738 |
+| 消融：无数据 / 语境几何拟合（式 (8)） | -4.98 / -8.01 | +1.57 / +2.04 | -6.95 / -1.11 | -4.29 / +9.16 | -6.96 / -7.57 | -3.61 / +8.30 | -4.05 / +2.16 | 0.1803 / 0.1418 | 0.782 / 0.723 / 0.738 |
 | **主方案：算法 1 键值逆向（$`L=256, \lambda_{\text{feat}}=0`$）** | +18.86 | +26.35 | +33.80 | +42.75 | +15.70 | +39.42 | +31.60 | **0.0555** | 0.930 / 0.926 / 0.934 |
 | 消融：隐状态联合逆向（$`L=256, \lambda_{\text{feat}}\gt 0`$） | +17.93 | +24.15 | +31.32 | +40.57 | +13.20 | +37.29 | +29.31 | 0.0652 | 0.901 / 0.917 / 0.910 |
 
-**表 8：六类挂载槽位的同语境分布对齐增益 $`G_{\text{ctx}}`$、跨位置漂移 $`D_{\text{drift}}`$ 与末层（第 36 层）隐状态余弦相似度。**
-
-表 8 与图 8 证实了三项关键设计选择：（1）**起点训练方法在查询后槽位普遍失效**——即便经过全量 200 步及 128–256 词元随机前缀训练的参考 `CSPD`，移至查询后仍跌至 **-46.03%**（指令）与 **-34.84%**（数学，图 11(a)），长偏移漂移 KL 达 0.3633 nats；短预算前缀鲁棒 `CSPD` 在 `IFBench`（$`N=32`$）查询后槽位严格率跌至 21.88%。相比之下，`CRSP` 将非起点均值提至 **+35.17%**，漂移降低 2.37 倍（0.0778 nats），在 `IFBench` 全槽位保持 46.88%–50.00%（查询后高出前缀鲁棒 `CSPD` **+28.12 pp**）。（2）**纯输出分布逆向（算法 1）远胜几何拟合与中间层特征拟合**——逐层最小二乘几何拟合在第 0 层值张量上的相对误差高达 95.2%–96.3%，非起点均值仅 -4.05% 与 +2.16%；算法 1（$`\lambda_{\text{feat}}=0`$）在 163.7 秒内即达 **+31.60%** 非起点均值与全表最低漂移 **0.0555 nats**；若额外加入中间层隐状态对齐（$`\lambda_{\text{feat}}\gt 0`$），六个槽位增益反而一致回落至 +29.31%，说明强约束中间层会损害主干对外部语境的正常编码。（3）**单槽无教师基线在多轮语境下退化**——单槽 RFT（37.5%）、iRFT（50.0%）、DPO（31.3%）与单槽 GRPO（46.9%）在多轮语境下均回落至 40.6%–43.8%，而多槽自举与多槽 GRPO 均达 **50.00%**（图 8(b)），构成了算法 2 两阶段结合的基础。
+**表 8：六类挂载槽位的分布对齐增益 $`G_{\text{ctx}}`$、跨位置漂移 $`D_{\text{drift}}`$ 与末层隐状态余弦相似度。**
 
 ![图 8：六类挂载槽位分布对齐热力图及多槽与无强化学习教师路径的端到端准确率对比](figures/pfig09_crsp_positional_heatmap_and_drift.png)
 
-**图 8：六槽位分布对齐热力图与端到端对比。** **(a)** 直通 `CRSP` 与算法 1 在全部六类槽位保持正向增益，显著优于退化的起点前缀软提示与失效的几何拟合；**(b)** 在 `IFBench`（$`N=32`$）上，`CRSP` 与多槽无教师方法修复了查询后退化。
+**图 8：六槽位分布对齐热力图与端到端对比。** **(a)** 直通 `CRSP` 与算法 1 在全部六槽保持正向增益；**(b)** 在 `IFBench`（$`N=32`$）上，多槽 `CRSP` 与无教师路径有效修复了查询后退化。
 
-#### 多随机种子稳定性、两级压缩效应与检索干扰对比（算法 1 vs. 算法 2）
-
-表 9（留出 `IFEval` $`N=96`$，三随机种子 42、108、202）与表 10（`IFBench` $`N=64`$ 及注入 420 词元无关文档的 `post_rag` 检索噪声测试）配合图 9 对比了全部离线构造路径：
+在多随机种子留出 `IFEval` 与规模化 `IFBench`（含 420 词元无关检索文档噪声）评测中（表 9、表 10 与图 9），两项核心设计得到验证：其一，对于无教师构造的算法 2，单槽无教师方法（RFT、iRFT、DPO、单槽 GRPO）在多轮语境下均回落，而自举热启动将跨种子方差缩小 4.1 倍，在线阶段令参考策略 $`\pi_{\text{ref}}`$ 与策略模型接收一致共存输入更将最大 KL 散度压低 **29.3 倍**，显著修复了查询后槽位的性能回落；其二，经 16 词元 `KV-PD` 再压缩至 64 向量 `CRSP` 的紧凑算法 1 产生了明显的思维链精简效应，在预算内完成率、最终严格通过率与强检索噪声下均居全表首位（无教师算法 2 扩容至 $`L=128`$ 亦同步改善抗噪表现）。
 
 | 构造方法（留出 `IFEval`，$`N=96`$） | 挂载槽位 | 种子数 | 严格率均值 ± 标准差 (%) | 逐种子得分 `[42, 108, 202]` (%) | 完成准确率 (%) |
 | :--- | :---: | :---: | :---: | :---: | :---: |
@@ -458,7 +431,7 @@ K(A) = \frac{D_{\text{KL}}(T \Vert B) - D_{\text{KL}}(T \Vert A)}{D_{\text{KL}}(
 | **主方案：算法 1 键值逆向（组合安全三随机种子，$`L=64`$）** | **查询后** | **3** | **63.20 ± 3.94** | `[67.71, 61.46, 60.42]` | **85.40** |
 | 算法 1（单域 $`L=64`$） / 直通 `CRSP`（$`L=256`$） | 查询后 | 1 | **71.88** / **72.92** | — | 88.46 / **92.11** |
 
-**表 9：留出 `IFEval`（$`N=96`$）三随机种子稳定性与完成准确率对比。** 标 `*` 项表示在线阶段仅对策略模型注入共存占位向量而未同步给参考策略 $`\pi_{\text{ref}}`$ 的消融对照。
+**表 9：留出 `IFEval`（$`N=96`$）三随机种子稳定性与完成准确率。** 标 `*` 项表示在线阶段未向参考策略 $`\pi_{\text{ref}}`$ 同步输入共存占位向量的消融对照。
 
 | 构造方法（`IFBench`，$`N=64`$，最大生成 2048 词元） | 挂载槽位 | 向量数 | 提示严格率 (%) | 指令严格率 (%) | 完成数 (/64) | 完成准确率 (%) | 检索后干扰 (+420 词元噪声, %) |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -470,17 +443,17 @@ K(A) = \frac{D_{\text{KL}}(T \Vert B) - D_{\text{KL}}(T \Vert A)}{D_{\text{KL}}(
 | 算法 1 键值逆向蒸馏 | 查询前 / 查询后 | 256 | 43.75 / 40.62 | 40.54 / 37.84 | 38 / 37 | 73.68 / 70.27 | 39.06（$`L=256`$） |
 | **主方案：算法 1 两级压缩（紧凑版）** | **查询后** | **64** | **53.12** | **51.35** | **43** | **79.07** | **48.44**（完成准确率 **79.49%**） |
 
-**表 10：`IFBench`（$`N=64`$）各构造路径的严格通过率、完成准确率与 420 词元无关检索干扰对比。**
-
-三点规律支撑了主方案设计：（1）**两阶段热启动与对齐参考消除方差与发散**——算法 2 在查询前将跨种子标准差较冷启动 GRPO 缩小 **4.1 倍**（6.51% → 1.59%）；在线阶段若未将共存占位向量同步给 $`\pi_{\text{ref}}`$，最大 KL 散度飙升至 0.897 nats 使查询后均值跌至 54.17% ± 13.62%，而同步输入对齐参考后三随机种子最大 KL 降低 **29.3 倍**至 **0.0306 nats**，查询前升至 **72.92 ± 3.76%**，查询后恢复至 **67.36 ± 6.10%**（+13.19 pp，标准差缩小 2.2 倍）。（2）**两级压缩带来显著思维链精简收益**——从 16 词元 `KV-PD` 压缩至 64 向量 `CRSP` 的紧凑算法 1 在 `IFBench`（$`N=64`$）取得最高严格率 **53.12%**（为源 `KV-PD` 37.50% 的 **141.7%**）与最高完成准确率 **79.07%**，预算内完成数提高 34.4%（32 → 43）。（3）**强检索干扰下的紧凑抗噪优势**——面对 420 词元无关文档噪声，紧凑算法 1（$`L=64`$）以 **48.44%**（完成准确率 **79.49%**）居全表首位，领先冻结基座 +10.94 pp；无教师算法 2 扩容至 $`L=128`$ 后检索干扰得分提升 +4.69 pp 追平基座（37.50%）。
+**表 10：`IFBench`（$`N=64`$）各构造路径的严格通过率、完成准确率与 420 词元检索干扰对比。**
 
 ![图 9：留出 IFEval 三随机种子稳定性、IFBench N=64 准确率与完成准确率及 420 词元检索干扰对比](figures/pfig10_crsp_multiseed_and_scaled_ifbench64.png)
 
-**图 9：多随机种子稳定性、`IFBench`（$`N=64`$）与检索噪声对比。** **(a)** 算法 2 热启动降方差 4.1×，对齐参考将查询后恢复至 67.4%（+13.2 pp）；**(b)** 紧凑算法 1（$`L=64`$）严格率与完成准确率均列首位；**(c)** 420 词元检索噪声下，紧凑算法 1（48.4%）居首，无教师算法 2 扩容至 $`L=128`$ 提高 +4.7 pp。
+**图 9：多随机种子稳定性、`IFBench`（$`N=64`$）与检索噪声对比。** **(a)** 算法 2 热启动降低方差，对齐参考显著恢复查询后表现；**(b)–(c)** 紧凑算法 1（$`L=64`$）在常规与强检索噪声下均列首位。
 
-### 5.2 长上下文衰减（$`0 \to 8192`$）与 36 层因果通路消融
+### 4.4 组件消融：长上下文衰减、36 层因果通路、多专家布局与超参数敏感性
 
-表 11 与图 10 在 $`L_{\text{ctx}} \in \lbrace 0, 512, 1024, 2048, 4096, 8192\rbrace`$ 非重复真实长上下文上对比了起点固定 `CSPD`、`KV-PD`、固定于起点的同权重 `CRSP` 对照以及滑动挂载于 `pre_query` 的 `CRSP`：
+#### 长上下文衰减（$`0 \to 8192`$）与 36 层因果遮蔽
+
+表 11 与图 10 在非重复真实长上下文上分离了长程衰减的两类原因：固定于起点的输入软提示因浅层注意力大量流失（九层注意力降幅超半数，参考 `CSPD` 浅层流失逾九成）而随长度显著回落甚至翻负；逐层 `KV-PD` 凭借深层持续维持高注意力占比而保持长程正增益；而同权重对照最具说服力——完全相同的 `CRSP` 权重固定于起点时在 8192 词元严重崩塌，仅改为随查询滑动至 `pre_query` 后便立刻恢复高增益与 91.6% 的模块注意力留存率，并取得最低漂移。
 
 | 单专家配置与挂载槽位 | 领域 | $`L_{\text{ctx}}=0`$ (%) | $`512`$ (%) | $`1024`$ (%) | $`2048`$ (%) | $`4096`$ (%) | $`8192`$ (%) | 8192 漂移 KL ↓ |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -495,13 +468,11 @@ K(A) = \frac{D_{\text{KL}}(T \Vert B) - D_{\text{KL}}(T \Vert A)}{D_{\text{KL}}(
 
 **表 11：单专家在 $`L_{\text{ctx}} \in [0, 8192]`$ 非重复长上下文下的分布对齐增益与 8192 词元漂移。**
 
-同权重对照清晰分离了长上下文下的三类机制：（1）固定于起点的输入软提示受浅层注意力严重流失拖累——短预算前缀鲁棒 `CSPD` 九层平均注意力衰减 54.8%（浅层流失 **71.2%**），8192 词元数学域跌至 -82.9%；即便全量 200 步高范数参考指令 `CSPD`，九层注意力亦从 7.44% 骤降至 1.59%（浅层流失 **-90.6%**），双域增益较峰值回落 -32.0% 与 -40.8%。（2）16 词元起点 `KV-PD` 凭借深层（第 29–35 层）保持 **36.0%**、九层平均 **24.75%**（留存 77.6%）的注意力占比维持长程正增益（+29.2% / +16.8%）。（3）将完全相同的 `CRSP` 权重从序列起点移至随查询滑动的 `pre_query` 槽位，8192 词元增益立即从 -8.4% / -225.5% 跃升至 **+30.2% / +25.2%**（净差 **+38.6 / +250.7 pp**）；滑动挂载的算法 1 在 512–8192 词元间模块注意力留存率高达 **91.6%**（6.94% → 6.36%），并取得最低 8192 词元漂移（0.0906 / 0.0227 nats）。
-
 ![图 10：单专家长上下文衰减（0 至 8192 词元）与九层注意力占比分析](figures/pfig12_long_context_single_expert_and_mechanism.png)
 
-**图 10：单专家长上下文衰减（$`0 \to 8192`$）与九层注意力占比。** **(a)–(b)** 同权重对照证实滑动槽位彻底消除了位置距离退化；**(c)** 16 词元起点 `KV-PD` 保持 24.75% 注意力，滑动 `CRSP` 在 512–8192 词元保持 91.6% 留存，而起点 `CSPD` 浅层流失 71.2%。
+**图 10：单专家长上下文衰减与逐层注意力占比。** **(a)–(b)** 同权重对照表明滑动槽位消除了位置距离退化；**(c)** 滑动 `CRSP` 与起点 `KV-PD` 维持高注意力留存，而起点 `CSPD` 浅层明显流失。
 
-我们在全部 36 层上进一步实施了累计直接响应通路（回复词元到模块）因果遮蔽消融（表 12 与图 11(b)，未遮蔽校验误差为 0）。在 $`L=0`$ 下，三类方法前 12 层（`[0, 12)`）的直接贡献均微弱（-14.0% 至 +9.6%），主要增益集中于中层 `[16, 24)`（+48.2 至 +61.1 pp），仅开放中深层 `[16, 36)` 即可保留 **94.3%–115.0%** 增益。进入 $`L=4096`$ 后，紧邻回复的查询后算法 1 将前 8 层（`[0, 8)`）直接贡献从 -18.3% 显著前移至 **+21.9%**，起点 `KV-PD` 将 `[0, 16)` 提升至 **+43.2%**，而位于起点的参考 `CSPD` 在 `[0, 16)` 扣除间接基线 +17.2% 后的净直接增量仅 +11.5%。
+全部 36 层的累计直接响应通路因果遮蔽（表 12 与图 11(b)）进一步揭示了层级分工：短上下文下三类方法的核心直接贡献集中于中层 `[16, 24)`；进入 4096 词元长上下文后，紧邻回复的滑动 `CRSP` 与起点 `KV-PD` 显著前移并增强了浅中层的直接通路贡献，而固定起点的参考 `CSPD` 浅层净增量微弱。
 
 | 36 层累计直接通路消融（未遮蔽校验误差 = 0） | 语境长度 | 仅开浅层 `[0, 0)` / `[0, 8)` / `[0, 12)` / `[0, 16)` / `[0, 24)` (%) | 仅开中深层 `[12, 36)` / `[16, 36)` / `[20, 36)` / `[24, 36)` (%) |
 | :--- | :---: | :---: | :---: |
@@ -513,13 +484,11 @@ K(A) = \frac{D_{\text{KL}}(T \Vert B) - D_{\text{KL}}(T \Vert A)}{D_{\text{KL}}(
 
 ![图 11：全量 200 步参考 CSPD 六槽位退化、36 层逐层因果通路消融与完整轨迹端到端升级](figures/pfig15_official_cspd_eos_and_pathway.png)
 
-**图 11：参考 `CSPD` 六槽退化、36 层因果通路消融与完整轨迹升级。** **(a)** 全量 200 步参考 `CSPD` 在查询后与长偏移失效；**(b)** 36 层直接通路 `[0, l)` 曲线显示中层 `[16, 24)` 集中贡献及 4096 词元下滑动 `CRSP` 浅层前移；**(c)** 完整轨迹过滤使 `KV-PD` 六项端到端均值提高 +9.0 pp，100 步扩展训练的算法 1 进一步达 60.4%（4096 词元 `MATH` 达 71.9%）。
+**图 11：参考 `CSPD` 六槽退化、36 层因果消融与完整轨迹升级。** **(a)** 全量参考 `CSPD` 移至查询后与长偏移失效；**(b)** 36 层因果遮蔽曲线显示中层集中贡献及长上下文下滑动 `CRSP` 的浅层前移；**(c)** 完整轨迹过滤全面提升端到端准确率。
 
-### 5.3 多专家分槽布局、注入顺序全 6 排列与超参数敏感性
+#### 多专家物理布局、全 6 排列顺序消融与超参数敏感性
 
-#### 三专家分槽组合干扰与输入空间容量边界
-
-在三专家分槽布局（文档置 `post_system`、数学置 `pre_query`、指令置 `post_query`）上，表 13 与图 12 对比了四套并发方案的留出 Top-32 跨专家干扰与端到端准确率。组合安全训练将高幅值文档模块（$`\rho_{\max}=0.14`$）向指令域的干扰削减 45.0%（0.1272 → 0.0700）；主方案**算法 1 组合安全**取得最低三专家总干扰（**0.0533**，较无隔离降 **2.95 倍**）与最高信号干扰比（**4.41×**，提高 **9.0 倍**），在三项端到端基准上全面优于直通组合安全方案（`IFEval` +8.33 pp，`IFBench` +7.81 pp，完成准确率 **72.97%**）。
+在三专家并发干扰测试中（表 13 与图 12），组合安全训练显著压低跨专家干扰，主方案算法 1 将三专家干扰较无隔离基线降低近三倍、信号干扰比提高九倍。与此同时，图 12(b)、(c) 揭示了两项核心边界：其一，将数学与指令模块由相邻拼接改为**分槽插入**（数学置 `pre_query`、指令置 `post_query`）大幅提升数学端到端表现，对称 $`\mathcal{L}_{\text{null}}`$ 则消除了同槽顺序差；其二，即使放宽第 0 层 `CRSP` 长度与范数上限，其在未见私有文档多条件规则上的准确率仍为 **0.0%**，直接引出第 5 节的逐层 `KV-PD` 规则通道。
 
 | 三专家分槽并发方案（文档系统后、数学查询前、指令查询后） | 总向量数 | 指令域干扰 KL ↓ | 文档→指令干扰 ↓ | 信号干扰比 ↑ | `IFEval` 严格 / 完成准确率 (%) | `IFBench` 严格 / 完成准确率 (%) | `MATH` 准确率 (%) |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -528,17 +497,13 @@ K(A) = \frac{D_{\text{KL}}(T \Vert B) - D_{\text{KL}}(T \Vert A)}{D_{\text{KL}}(
 | 有教师直通组合安全 | 256 | 0.0591 | **0.0700** | 3.73× | 56.25 / 83.08 | 34.38 / 64.71 | 43.75 |
 | **主方案：算法 1 组合安全** | **256** | **0.0533 (-66.0%)** | **0.0700 (-45.0%)** | **4.41×** | 64.58 / **86.11** | **42.19** / **72.97** | **45.83** |
 
-**表 13：四套三专家并发方案的跨专家干扰（nats）与同步端到端准确率对比。**
-
-图 12(b)、(c) 进一步展示了两项关键消融结论：（1）将相同数学与指令模块从同槽相邻拼接（`MATH` 52.08%–54.17%）改为**分槽插入**（数学置 `pre_query`、指令置 `post_query`）使 `MATH` 跃升至 **70.83%**（+16.66 pp），配合双向 $`\mathcal{L}_{\text{null}}`$ 在同槽正反拼接上实现 **0.00 pp** 顺序差（`IFEval` 71.88% vs. 71.88%，`MATH` 50.00% vs. 50.00%）；（2）在 `HeliosPay v4.2`（$`N=36`$）上，即使将第 0 层 `CRSP` 容量放宽至 $`L=128, \rho_{\max}=0.14`$，常量事实虽随临近查询提高 5.0 倍（系统后 8.3% < 查询后 25.0% < 查询前 41.7%），但全部槽位的多条件未见私有规则准确率仍为 **0.0%**，直接验证了第 2.1 节双通道分工的必要性。
+**表 13：四套三专家并发方案的跨专家干扰（nats）与端到端准确率对比。**
 
 ![图 12：三专家跨领域干扰矩阵、双专家分槽增益与置换不变性及私有文档跨槽容量边界](figures/pfig11_crsp_multiexpert_composition_and_duality.png)
 
-**图 12：多专家分槽干扰、布局增益与私有文档容量边界。** **(a)** 算法 1 组合安全方案将三专家干扰降 2.95×、本域信号升 3.04×；**(b)** 分槽布局较相邻拼接提高 `MATH` +16.7 pp，双向 $`\mathcal{L}_{\text{null}}`$ 实现 0.00 pp 顺序差；**(c)** 第 0 层 `CRSP` 在未见私有规则上为 0.0%，明确与 `KV-PD` / 事实记忆通道的边界。
+**图 12：多专家并发干扰、分槽增益与私有文档边界。** **(a)** 算法 1 组合安全显著压低跨域干扰；**(b)** 分槽布局优于同槽拼接，对称 $`\mathcal{L}_{\text{null}}`$ 消除顺序差；**(c)** 第 0 层 `CRSP` 在未见私有规则上失效。
 
-#### 长上下文多专家组合与全 6 排列顺序消融
-
-表 14、表 15、表 16 及图 13、图 14 给出了双专家、四专家（`MCSI` vs. `ISCM`）以及三专家（D=文档、M=数学、I=指令，全部 $`3!=6`$ 排列）在 $`0 \to 8192`$ 长上下文下的组合与顺序消融：
+长上下文双专家、四专家与三专家全 6 排列消融（表 14–16 与图 13–14）进一步归纳了四条明确的布局规律：（1）序列起点拼接在长上下文下衰减严重且存在明显的靠前位置优势；（2）逐层 `KV-PD` 保持近乎严格的顺序不变性（全排列跨度不超过 0.4 pp），采用完整轨迹过滤后全部六项端到端指标一致上升；（3）滑动 `CRSP` 应避免在查询后同槽堆叠，而**推理置 `pre_query`、约束置 `post_query`** 的分槽布局在 4096 词元下显著优于互换布局，按完整轨迹长度扩展至 100 步训练后在全部三项基准上均达高完成准确率；（4）**严禁将高幅值模块置于长历史之前**——将高幅值文档模块置于长历史前的 `post_system` 会沿深层污染整段 4096 词元历史隐状态导致崩溃，移至长历史之后立即恢复，而全置 `pre_query` 是三专家全部 6 排列均值为正的唯一布局。
 
 | 多专家方法、布局与注入顺序 | 指令增益（0 / 1k / 4k / 8k, %） | 数学增益（0 / 1k / 4k / 8k, %） | 4k/8k 顺序或互换差（指令 / 数学, pp） | 跨专家干扰 KL（4k / 8k） |
 | :--- | :---: | :---: | :---: | :---: |
@@ -560,7 +525,7 @@ K(A) = \frac{D_{\text{KL}}(T \Vert B) - D_{\text{KL}}(T \Vert A)}{D_{\text{KL}}(
 | 消融：算法 1 分槽 — 高幅值文档置系统后（2 排列） | $`L=4096`$ | -186.8 / -183.5 | -221.6 / -215.0 | -9.3 / -11.3 | **-139.2 (`DMI`) / -136.6 (`DIM`)** |
 | 算法 1 分槽 — 文档置长历史后（查询前/后，4 排列） | $`L=4096`$ | -18.9 至 -10.3 | -2.6 至 +10.7 | +54.4 至 **+64.1** | +10.9 (`MID`) 至 **+21.5 (`IDM`)** |
 
-**表 15：三专家（文档 D、数学 M、指令 I）全部 6 种排列在 $`L_{\text{ctx}}=0`$ 与 $`L_{\text{ctx}}=4096`$ 下的三域对齐增益（%）。**
+**表 15：三专家全部 6 种排列在 $`L_{\text{ctx}}=0`$ 与 $`L_{\text{ctx}}=4096`$ 下的三域对齐增益（%）。**
 
 | 端到端基准与配置（相同生成预算与测试语境） | `MATH` ($`N=32`$) `0 → 4096` (%) | `IFBench` ($`N=32`$) `0 → 4096` (%) | `IFEval` ($`N=48`$) `0 → 4096` (%) | 4096 完成准确率（数学 / IFBench / IFEval, %） |
 | :--- | :---: | :---: | :---: | :---: |
@@ -575,21 +540,17 @@ K(A) = \frac{D_{\text{KL}}(T \Vert B) - D_{\text{KL}}(T \Vert A)}{D_{\text{KL}}(
 | 完整轨迹算法 1 分槽（45 步，数学查询前 + 指令查询后） | 43.75 → 62.50 | **53.12 → 53.12 (0.0 pp)** | 70.83 → 66.67 | 76.9 / 77.3 / 82.0 |
 | **主方案：完整轨迹算法 1 分槽（100 步，数学查询前 + 指令查询后）** | 46.88 → **71.88** | 43.75 → 50.00 | **77.08** → 72.92 | **82.1 / 84.2 / 87.5** |
 
-**表 16：三项端到端自回归基准在 $`L_{\text{ctx}}=0`$ 与 $`L_{\text{ctx}}=4096`$ 下的综合对比（含完整轨迹升级、100 步扩展与分槽互换）。**
-
-表 14–16 确立了多专家布局的四条工程准则：（1）起点拼接存在明显的**靠前位置优势**与长程退化（8192 词元 `ISCM` 高于 `MCSI` +12.3 pp，短预算双专家 `CSPD` 在 4096 词元 `IFEval`/`IFBench` 暴跌 -39.6/-34.4 pp，三专家 6 排列跨度 350.3 pp）；（2）逐层 `KV-PD` 保持近乎严格的顺序不变性（全排列跨度 $`\le 0.4\text{ pp}`$，`IFBench` 4096 词元正反序差精确为 0.00 pp）；（3）滑动 `CRSP` 应避免在查询后同槽堆叠（数学顺序差达 **14.0 pp**），而**数学置查询前 + 指令置查询后**的分槽布局在 4096 词元下三基准均值领先互换布局 **+9.72 pp**（`MATH` +25.0 pp），100 步完整轨迹版将六项均值推至 **60.42%**（4096 词元 `MATH` 达全表最高 **71.88%**，三项完成准确率 82.1%/84.2%/87.5%）；（4）**高幅值模块绝不能置于长历史之前**——将高幅值文档模块放在长历史之前的 `post_system`（`DMI`/`DIM`）会经 36 层破坏全部 4096 词元隐状态，使三域均值跌至 **-139.2% / -136.6%**；移至长历史之后立即恢复至 +10.9%–+21.5%（差值 **160.7 pp**），而三专家全置 `pre_query` 是全部 6 排列均值为正的唯一布局（+23.5% 至 +27.6%）。
+**表 16：三项端到端自回归基准在 $`L_{\text{ctx}}=0`$ 与 $`L_{\text{ctx}}=4096`$ 下的综合对比。**
 
 ![图 13：长上下文双专家组合稳定性、4096 词元端到端准确率与私有文档长上下文衰减](figures/pfig13_long_context_composition_and_doc_e2e.png)
 
-**图 13：长上下文双专家稳定性、4096 词元端到端评测与私有文档长上下文对照。** **(a)–(b)** 起点前缀鲁棒 `CSPD` 双专家在 4096 词元明显退化，而 `KV-PD` 与分槽滑动 `CRSP` 保持稳定；**(c)** 短上下文私有文档 `KV-PD` 在 $`\ge 1024`$ 词元规则失效，经 0–2048 前缀随机化恢复至 25.0%–45.8%（4096 词元达 29.2%），紧邻查询的 `Micro-RAG` 维持 83.3%–100.0% 事实召回。
+**图 13：长上下文双专家稳定性、4096 词元端到端评测与私有文档衰减。** **(a)–(b)** `KV-PD` 与分槽滑动 `CRSP` 在 4096 词元保持稳健，而起点 `CSPD` 明显退化；**(c)** 私有文档长上下文对照（详见第 5.2 节）。
 
 ![图 14：双专家槽位与顺序敏感性、三专家全 6 排列分布及 4096 词元端到端顺序互换验证](figures/pfig14_injection_order_and_slot_permutations.png)
 
-**图 14：多专家注入顺序与槽位互换消融。** **(a)** 各架构顺序或互换差对比；**(b)** 4096 词元三专家 6 排列分布展示 `KV-PD` 高度集中、文档置系统后失效与全置查询前全部为正的规律；**(c)** 4096 词元端到端互换验证数学查询前 + 指令查询后优势与 `KV-PD` 0.0 pp 顺序差。
+**图 14：多专家注入顺序与槽位互换消融。** **(a)** 各架构顺序敏感性对比；**(b)** 4096 词元三专家全 6 排列分布验证高幅值不可置于长历史前；**(c)** 端到端互换验证推理置查询前、约束置查询后的优势。
 
-#### 超参数平稳区间扫描（$`\rho_{\max}`$ 与 $`\lambda_{\text{null}}`$）
-
-表 17 与图 15 在算法 1（$`L=64`$）上单因素扫描了 $`\rho_{\max}`$ 与 $`\lambda_{\text{null}}`$。$`\rho_{\max} \in [0.035, 0.080]`$ 构成宽阔平稳平台（非起点均值 +29.3%–+31.0%，4096 词元双专家保持指令 +25.6%–+26.6% 与数学 +22.6%–+24.1%，默认值 0.047 取得峰值 SIR **6.77×**；完全取消裁剪则非起点均值回落至 +27.56%、漂移升至 0.0896 nats）。$`\lambda_{\text{null}} \in [0.05, 0.50]`$ 均有效降低数学域干扰并将 4096 词元双专家数学增益提升 +1.1 至 +2.2 pp（0.50 处数学干扰低至 **0.0215 nats**、SIR 达 **6.90×**）；仅当增至 1.00 过度约束时才会压制本域拟合（非起点均值降至 +23.91%、SIR 降至 4.62×）。因此 `U-CRSP` 的默认超参数区间具备良好的工程鲁棒性。
+超参数单因素敏感性扫描（表 17 与图 15）表明，`CRSP` 不依赖精细调参：均方根范数上限 $`\rho_{\max} \in [0.035, 0.080]`$ 与非目标保持权重 $`\lambda_{\text{null}} \in [0.05, 0.50]`$ 均呈宽阔平稳高平台，兼顾多槽对齐增益、跨专家隔离与长上下文组合稳定性，仅在完全撤去裁剪或过度施加约束（$`\lambda_{\text{null}}=1.00`$）时才会出现性能回落。
 
 | 扫描维度与取值 | 最终 RMS | 非起点均值 $`G_{\text{ctx}}`$ (%) | 查询后 $`G_{\text{ctx}}`$ (%) | 跨位置漂移 $`D_{\text{drift}}`$ ↓ | 数学域干扰 KL ↓ | 信号干扰比 SIR ↑ | 4096 双专家指令 / 数学 (%) |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -604,21 +565,21 @@ K(A) = \frac{D_{\text{KL}}(T \Vert B) - D_{\text{KL}}(T \Vert A)}{D_{\text{KL}}(
 | $`\lambda_{\text{null}}=0.50`$ | 0.0429 | +29.49 | +21.04 | 0.0873 | **0.0215** | **6.90×** | +26.47 / +23.21 |
 | $`\lambda_{\text{null}}=1.00`$（过度约束） | 0.0426 | +23.91 | +14.70 | 0.0908 | 0.0251 | 4.62× | +22.08 / +23.46 |
 
-**表 17：算法 1（$`L=64`$）对均方根范数上限 $`\rho_{\max}`$ 与非目标保持权重 $`\lambda_{\text{null}}`$ 的单因素敏感性扫描。**
+**表 17：算法 1（$`L=64`$）对范数上限 $`\rho_{\max}`$ 与非目标保持权重 $`\lambda_{\text{null}}`$ 的敏感性扫描。**
 
 ![图 15：算法 1 对范数裁剪上限 rho_max 与非目标保持权重 lambda_null 的超参数敏感性曲线](figures/pfig17_hyperparam_sensitivity.png)
 
-**图 15：超参数敏感性扫描。** **(a)** $`\rho_{\max} \in [0.035, 0.080]`$ 保持宽阔高平台，默认 0.047 取得峰值 SIR（6.77×）；**(b)** $`\lambda_{\text{null}} \in [0.05, 0.50]`$ 持续改善 4096 词元双专家兼容性与隔离度（0.50 处 SIR 达 6.90×），1.00 时过度约束。
+**图 15：超参数敏感性曲线。** $`\rho_{\max} \in [0.035, 0.080]`$ 与 $`\lambda_{\text{null}} \in [0.05, 0.50]`$ 均具宽阔平稳区间。
 
 ---
 
-## 6. 组件消融与替代方案对比（二）：私有文档持续学习与四条模型无关事实压缩路线
+## 5. 场景二实验：未见私有规则的路由 `KV-PD` 与组件消融
 
-本节针对 `U-CRSP` 的组件三（第 2.4 节），在五域未见合成私有文档基准上系统评测持续学习防遗忘能力、2×2 `Micro-RAG` 分工消融、四条完全不依赖旋转位置编码改动的模型无关事实压缩路线、`QD-kNN-FactMem` 收敛验证以及长上下文规则与事实无意图分流联合执行。对应脚本见 [`src/exp2b_doc_nll_cl.py`](../src/exp2b_doc_nll_cl.py)、[`src/exp4_doc_cl_breakthroughs.py`](../src/exp4_doc_cl_breakthroughs.py)、[`src/exp5_doc_cl_stress_tests.py`](../src/exp5_doc_cl_stress_tests.py)、[`src/exp10b_longctx_e2e_and_doc_kvpd.py`](../src/exp10b_longctx_e2e_and_doc_kvpd.py)、[`src/exp13_microrag_and_longctx_doc_ablation.py`](../src/exp13_microrag_and_longctx_doc_ablation.py)、[`src/exp16_model_agnostic_fact_compression.py`](../src/exp16_model_agnostic_fact_compression.py) 与 [`src/exp16b_converged_universal_eval.py`](../src/exp16b_converged_universal_eval.py)。
+本节评测场景二（预训练未见的多条件私有规则），依次考察五域持续学习的防遗忘特性、与事实检索的 2×2 贡献拆分、4 词元增量补丁更新、无意图分流的微检索感知共载，以及长上下文下的规则保持能力。对应脚本见 [`src/exp2b_doc_nll_cl.py`](../src/exp2b_doc_nll_cl.py)、[`src/exp4_doc_cl_breakthroughs.py`](../src/exp4_doc_cl_breakthroughs.py)、[`src/exp5_doc_cl_stress_tests.py`](../src/exp5_doc_cl_stress_tests.py)、[`src/exp10b_longctx_e2e_and_doc_kvpd.py`](../src/exp10b_longctx_e2e_and_doc_kvpd.py)、[`src/exp13_microrag_and_longctx_doc_ablation.py`](../src/exp13_microrag_and_longctx_doc_ablation.py) 与 [`src/exp16b_converged_universal_eval.py`](../src/exp16b_converged_universal_eval.py)。
 
-### 6.1 五域私有文档持续学习、2×2 `Micro-RAG` 组件消融与 4 词元增量补丁
+### 5.1 五域持续学习无遗忘、2×2 分工消融与 4 词元增量补丁
 
-在五域未见企业规范持续学习基准上（完整文档 435–726 词元、均值 584.2 词元；完整常量卡片 122–183 词元、均值 151.4 词元；单域 `KV-PD` 80 步耗时 55–58 秒，BF16 文件 2.36 MB；自动路由器采用 0.25 语义余弦相似度与 0.75 词元重合度加权、域外拒答阈值 0.22），表 18a 与图 16 显示：直接输入软提示在三域私有文档上单域仅 11.76%–44.12%（增至 $`L=256`$ 时反从 38.89% 跌至 27.78%），多域直接拼接全降至 0.0%；顺序 LoRA 在完成五域学习后前四域几乎完全遗忘（总均值 15.3%）。相比之下，自动路由 `KV-PD + Micro-RAG` 在五域规则题上实现 100.0% 路由准确率，取得 **57.50%** 规则准确率、**96.00%** 常量事实准确率与 **91.67%** 域外拒答率，跨领域遗忘率为 **0.00%**，最终五域总均值（69.2%）为顺序 LoRA 的 **4.53 倍**。此外，私有文档 `KV-PD` 参数偏移 RMS 达 0.21–0.23（显著高于程序性专家的 0.13–0.14），去掉自动路由直接拼接多域文档 `KV-PD` 会降至 0.0%–5.9%，证明私有文档规则模块必须按域路由隔离。
+在五份预训练未见的企业规范基准上（表 18a 与图 16），第 0 层输入软提示在多域直接拼接后完全崩溃，顺序 LoRA 在依次学习五个领域后亦对前四个旧域发生严重遗忘。相反，按域自动路由的逐层 `KV-PD` 凭借单域独立存储与精确路由隔离，实现了跨领域零遗忘持续学习，五域综合均值达到顺序 LoRA 的 **4.53 倍**。消融同时表明，私有规则 `KV-PD` 的参数偏移幅度明显高于程序性专家，若撤去自动路由直接拼接多域规则缓存，准确率会迅速坍塌，证实私有规则必须保持单域路由隔离。
 
 | 五域私有文档持续学习方法 | 域 A 规则/事实 | 域 B 规则/事实 | 域 C 规则/事实 | 域 D 规则/事实 | 域 E 规则/事实 | 五域均值 规则 / 事实 | 域外拒答 | 跨领域遗忘 |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -631,142 +592,151 @@ K(A) = \frac{D_{\text{KL}}(T \Vert B) - D_{\text{KL}}(T \Vert A)}{D_{\text{KL}}(
 
 ![图 16：五域私有文档持续学习中自动路由 KV-PD、顺序 LoRA 与输入空间拼接的逐域演化曲线](figures/pfig07_kvpd_5domain_forgetting.png)
 
-**图 16：五域私有文档持续学习逐域演化曲线。** 自动路由 `KV-PD + Micro-RAG` 保持 0.00% 跨领域遗忘，五域最终均值达 69.2%（4.53× 于顺序 LoRA）。
+**图 16：五域私有文档持续学习演化曲线。** 自动路由 `KV-PD` 消除跨领域遗忘，综合表现远高于顺序 LoRA 与输入拼接。
 
-为严格拆分 `KV-PD` 与 `Micro-RAG` 各自贡献并与完整文档全文 RAG 进行词元和延迟对照，表 18b 与图 17 给出了统一路由器下的 2×2 组件消融、长度缩放与版本增量更新结果：
+为严格分离规则模块与事实检索的各自贡献，我们在统一自动路由器下完成了 2×2 组件消融并与完整文档 RAG 进行了延迟对照（表 18b 与图 17）。结果表明二者职责高度正交：仅挂载常量卡片承担了全部字面事实精度但规则推理为零，而仅挂载 `KV-PD` 承担了全部多条件规则推理，其常量事实召回则明显受限。若将未经适配的标准 `KV-PD` 与常量卡片直接同时加载而不做意图分流，规则性能会因输入分布偏移而急剧下降；通过在训练期混入卡片文本，卡片感知 `KV-PD` 无需意图分流即可稳定共载二者，推理延迟仅为关闭思考全文 RAG 的四分之一、开启思考全文 RAG 的十一分之一。此外，图 17(b)–(c) 展示了 `KV-PD` 的两项良好工程属性：一是规则准确率随键值长度 $`L_{\text{kv}}`$ 单调提升（克服了输入软提示增容退化的问题）；二是在 `HeliosPay v4.2 → v5.0` 的不兼容规则修订中，冻结旧缓存并追加仅 **4 词元**的增量补丁即可在不足一分钟内将旧版规则错误率完全清零，同时取得高于全文上下文基线的新规则准确率。
 
 | 自动路由 2×2 组件与完整文档对照（五域 172 题 + 24 域外题） | 域 A–E 规则均值 (%) | 域 A–E 事实均值 (%) | 域外拒答 (%) | 平均提示词元数 | 推理延迟 (ms/题) |
 | :--- | :---: | :---: | :---: | :---: | :---: |
-| 仅 `Micro-RAG`（全五域，完整常量卡片） | **0.00** | **96.00** | **100.00** | 235.8 | 895.6 |
+| 仅常量卡片检索（全五域） | **0.00** | **96.00** | **100.00** | 235.8 | 895.6 |
 | 仅 `KV-PD`（$`L_{\text{kv}}=16`$，无卡片） | **55.84** | 42.67 | 91.67 | **99.8** | **273.8** |
-| 消融：标准 `KV-PD` + `Micro-RAG`（无分流直接共载） | **10.83** (-45.0 pp) | 81.67 (-14.3 pp) | 95.83 | 251.8 | 367.8 |
-| **系统位卡片感知 `KV-PD` + `Micro-RAG`（无分流共载）** | **54.17** (+43.3 pp) | **92.67** | **100.00** | 251.8 | **276.5** |
-| `KV-PD` + `Micro-RAG`（轻量意图分流） | **55.84** | **96.00** | 91.67 | **141.3** | 726.0 |
+| 消融：标准 `KV-PD` + 常量卡片（无分流直接共载） | **10.83** (-45.0 pp) | 81.67 (-14.3 pp) | 95.83 | 251.8 | 367.8 |
+| **系统位卡片感知 `KV-PD` + 卡片（无分流共载）** | **54.17** (+43.3 pp) | **92.67** | **100.00** | 251.8 | **276.5** |
+| `KV-PD` + 常量卡片（轻量意图分流） | **55.84** | **96.00** | 91.67 | **141.3** | 726.0 |
 | 完整文档 RAG（关闭思考，435–726 词元全文） | 41.67 (-14.2 pp) | **98.00** | **100.00** | 669.4 | 1147.7 |
 | 完整文档 RAG（开启思考，最大生成 768 词元） | **88.33** | 81.00 (-17.0 pp) | **100.00** | 669.4 | **3078.5** |
 
-**表 18b：五域私有文档 2×2 组件消融、无分流共载对比与完整文档 RAG 延迟对照。** 卡片感知共载逐域规则为 33.3/45.8/37.5/79.2/75.0%，事实为 83.3/90.0/100/100/90.0%。
-
-表 18b 与图 17 得出四项结论：（1）**严格分工**——仅 `Micro-RAG` 承担了全部 96.00% 常量事实精度但规则为 0.00%，而仅 `KV-PD` 承担了全部 55.84% 规则推理；（2）**直接共载干扰与感知训练修复**——标准无卡片 `KV-PD` 与完整卡片直接共载会使规则骤降 -45.0 pp（至 10.83%），而在训练中以 50% 概率混入卡片后，无分流共载即恢复至 **54.17%** 规则、**92.67%** 事实与 **100.0%** 域外拒答（延迟 276.5 ms/题）；（3）**相对全文 RAG 的延迟优势**——卡片感知 `KV-PD` 延迟较无思考全文 RAG 快 **4.15 倍**且规则反高 +12.5 pp，较开启思考全文 RAG 快 **11.1 倍**且避免思考耗尽导致的事实回落（81.0%）；（4）**长度单调扩展与 4 词元增量补丁**——图 17(b)–(c) 显示在 `HeliosPay v4.2` 上 `KV-PD` 随 $`L_{\text{kv}}=8/16/32`$ 单调升至 45.83% / 54.17% / **66.67%**；在 `v4.2 → v5.0` 不兼容规则修订中，仅追加 $`L_\Delta=4`$（295k 参数，57.0 秒）增量补丁即取得 **83.3%** 新规则准确率（超越全文基线 70.8%）并将旧版错误率从 50.0% 降至 **0.0%**。
+**表 18b：五域私有文档 2×2 组件消融、无分流共载对比与完整文档 RAG 延迟对照。**
 
 ![图 17：五域 Micro-RAG 2×2 消融与延迟对照、KV-PD 容量长度缩放及 4 词元版本增量更新](figures/pfig08_kvpd_scaling_and_delta_upgrade.png)
 
-**图 17：2×2 组件消融、`KV-PD` 长度扩展性与版本更新。** **(a)** 仅 `Micro-RAG` 承担事实精度（96.0%），卡片感知 `KV-PD` 消除共载干扰且延迟远低于全文 RAG；**(b)** `KV-PD` 规则准确率随槽位长度单调增至 66.7%；**(c)** 4 词元增量补丁 57 秒内将旧版错误降至 0.0%、新规则达 83.3%。
+**图 17：2×2 组件消融、`KV-PD` 容量缩放与版本增量补丁。** **(a)** 规则与事实职责完全正交，感知训练消除共载干扰且延迟远低于全文 RAG；**(b)** 规则准确率随键值长度单调提升；**(c)** 4 词元补丁快速清除旧版规则错误。
 
-### 6.2 四条模型无关事实压缩路线对比与 `QD-kNN-FactMem` 收敛消融
+### 5.2 规则与事实的微检索感知共载及长上下文规则恢复
 
-尽管完整常量卡片已将全文 RAG 从 584.2 词元压缩至 156.0 词元，但在多域、高并发或极严格上下文预算下仍需进一步压缩甚至摆脱文本词元注入。我们围绕**完全不依赖特定位置编码改性、可自然推广至任意架构**的约束，系统探索并对比了四条事实压缩路线，并据此收敛出组件三的主方案 `Atomic-PreQuery` 与零输入词元回退方案 `QD-kNN-FactMem`（表 19、表 20 与图 18）。
+表 19 进一步在 `HeliosPay v4.2`（24 道多条件规则题 + 12 道改写常量事实题）上系统考察了共载槽位选择与 $`0 \to 4096`$ 长上下文下的规则稳定性，得出三点关键结论（同时对应图 13(c) 与图 18(c)）：
 
-首先，对 `Qwen3-4B` 五域的词元审计表明：完整文档均值 584.2 词元，完整常量卡片注入均值 156.0 词元（`HeliosPay` 为 186.0 词元）；强行压缩为 `|` 分隔符号缩写的 `Symbolic Card` 实际均值仍达 126.7 词元（仅压缩 **1.23 倍**），因 BPE 分词器会将分隔符、缩写和单位切碎为大量子词；而 `Atomic-PreQuery` 的 Top-2 与 Top-1 单句注入均值分别仅 **46.4 词元**（压缩 3.4 倍）与 **23.5 词元**（较完整卡片压缩 **6.6 倍**，较完整文档压缩约 **25 倍**；`HeliosPay` 为 27.2 词元，压缩 **6.8 倍**），复用冻结主干自身的混合索引在全部 52 道未见改写事实题上的 Top-1 召回率高达 **98.1%**（`HeliosPay` 为 100.0%）。
+1. **将伴随事实从系统轮移至查询前（微检索感知 `KV-PD`）显著提升无分流共载规则精度**：在相同的 80 步训练与 16 词元键值容量下，将 186 词元完整卡片混入系统提示轮会扰动 `KV-PD` 的系统轮分布，使 `HeliosPay` 单域规则停留于 33.3%；改将仅 27.2 词元的单条 `Micro-RAG` 事实置于用户查询前（`pre_query`）后，不仅注入文本缩短 **6.8 倍**，规则准确率亦无损追平纯 `KV-PD` 单域上限（**54.2%**，提高 +20.9 pp），事实与域外拒答保持稳健。同时，欠收敛步数对照（35 步系统位单条事实）证实充分优化步数与规避系统轮扰动同样必要。
+2. **第 0 层滑动向量与单条 `Micro-RAG` 共载零干扰，但再次印证层深度边界**：将 64 向量第 0 层 `CRSP` 与单条 `Micro-RAG` 同时挂载于 `pre_query` 时，全区间 $`0 \to 4096`$ 事实准确率均保持 **100.0%**，表明两类查询局部模块可无干扰共存；然而第 0 层向量在未见多条件私有规则上始终为 0.0%，确立了私有规则必须依托逐层 `KV-PD` 的结构边界。
+3. **前缀随机化有效缓解长对话私有规则失效，与隔离子调用形成清晰权衡**：短上下文训练的私有规则 `KV-PD` 置于千余词元无关历史之后会因分布失配而失效；训练时随机混入 0–2048 词元无关历史后，1024–4096 词元规则得以明显恢复（在 4096 词元处达到关闭思考完整手册基线的 **7 倍**），但受限于 32 词元容量在短上下文处略有折中。因此，长对话系统可根据延迟与精度需求在单会话前缀随机化 `KV-PD` 与无历史独立子调用加载短上下文 `KV-PD` 之间灵活权衡。
 
-| 模型无关事实记忆路线（`Qwen3-4B`，五域 52 题 + 24 域外题） | 注入文本 / 虚拟词元 | 训练梯度步 | 域 A–E 逐域事实准确率 (%) | 五域事实均值 (%) | 域外拒答 / 误触发 (%) | 延迟 (ms/题) | `v4.2→v5.0` 热更新 `L=0 / 4k`（旧残留） |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **路线 4（主方案）：`Atomic-Top1 @ PreQuery`** | **23.5 / 0** | **0** | 91.7 / 70.0 / 90.0 / 100 / 100 | **90.33** (+11.7 pp) | **100.0** / — | **808.7** | 即时替换（0.0%） |
-| 路线 4（主方案备份）：`Atomic-Top2 @ PreQuery` | 46.4 / 0 | 0 | 91.7 / 90.0 / 80.0 / 90.0 / 90.0 | 88.33 (+9.7 pp) | **100.0** / — | 832.3 | 即时替换（0.0%） |
-| 对照：完整常量卡片 `Full Micro-RAG Card` | 156.0 / 0 | 0 | 83.3 / 80.0 / 70.0 / 60.0 / 100 | 78.67 | **100.0** / — | 893.3 | 即时替换（0.0%） |
-| 消融：符号缩写卡片 `Symbolic Card`（被证伪） | 126.7 / 0 | 0 | 50.0 / 80.0 / 60.0 / 30.0 / 60.0 | **56.00** (-22.7 pp) | **100.0** / — | 877.4 | — |
-| 路线 1 消融：第 0 层分簇 `Fact-CRSP Bank`（4×$`L=8`$） | 0 / 8 | 35–45 | 0.0 / 0.0 / 10.0 / 0.0 / 0.0 | **2.00** | **100.0** / — | 684.9 | 12.5 / 12.5（0.0%，352 s） |
-| 路线 3 消融：`MemTok-Compressor`（$`M=16`$，1.36M 参） | 0 / 16 | 120 | 见域 A–D 均 0.0；未见域 E 0.0 | **0.00** | — | — | 12.5 / 0.0（0.0%，193 s） |
-| 路线 2 消融：普通 `kNN-FactMem`（自动路由，裸键） | 0 / 0 | 0 | 66.7 / 40.0 / 70.0 / 60.0 / 70.0 | 61.33 | 75.0 / — | 1408.8 | 50.0 / **12.5**（0.0%，22 s） |
-| 路线 2 消融：普通 `kNN-FactMem`（免路由全局库） | 0 / 0 | 0 | 66.7 / 50.0 / 60.0 / 40.0 / 60.0 | 55.33 | **4.17** / **98.3** | 1322.9 | — |
-| **路线 2 收敛回退：`QD-kNN-FactMem`（自动路由）** | **0 / 0** | **0** | 50.0 / 40.0 / 50.0 / 60.0 / 70.0 | **54.00** | **87.50** / **4.2** | 1903.7 | **50.0 / 50.0**（0.0%，**3.22 s**） |
-| **路线 2 收敛回退：`QD-kNN-FactMem`（免路由全局库）** | **0 / 0** | **0** | 50.0 / 40.0 / 60.0 / 30.0 / 60.0 | 48.00 | **83.33** (+79.2 pp) / **8.3** | 1692.3 | — |
-
-**表 19：四条模型无关事实压缩路线与收敛 `QD-kNN-FactMem` 在五域未见改写事实、域外拒答及 `v4.2 → v5.0` 热更新上的全面对比。**
-
-| `HeliosPay` 长上下文事实消融（`Qwen3-4B`，$`N=12`$） | 注入文本 / 虚拟词元 | $`L_{\text{ctx}}=0`$ (%) | $`1024`$ (%) | $`2048`$ (%) | $`4096`$ (%) | 0 → 4096 衰减 (pp) |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| 冻结基座（未见性校验） | 0 / 0 | 0.00 | 0.00 | 0.00 | 0.00 | — |
-| **主方案：`Atomic-Top1 @ PreQuery`** | **27.2 / 0** | **91.67** | **83.33** | **83.33** | **83.33** | -8.34 |
-| **主方案备份：`Atomic-Top2 @ PreQuery`** | **53.0 / 0** | **91.67** | **83.33** | **91.67** | **91.67** | **0.00** |
-| 对照：完整常量卡片 `Full Card @ PreQuery` | 186.0 / 0 | 83.33 | 91.67 | 83.33 | 91.67 | +8.34 |
-| 消融：符号缩写卡片 `Symbolic Card @ PreQuery` | 146.0 / 0 | 50.00 | 75.00 | 75.00 | 66.67 | +16.67 |
-| 消融：`Fact-CRSP` 单体 $`L=32`$ / 分簇 $`L=4/8/16`$ | 0 / 4–32 | 0.0 / 0.0 / 0.0 / 0.0 | 0.0 / 0.0 / 0.0 / 8.3 | 0.0 / 0.0 / 0.0 / 8.3 | 0.0 / 0.0 / 0.0 / 8.3 | 持续塌缩 |
-| 消融：`MemTok-Compressor`（$`M=16`$，交叉注意力） | 0 / 16 | 0.00 | — | — | 0.00 | 持续塌缩 |
-| 消融：普通 `kNN`（含文档建库键，流形失配） | 0 / 0 | 0.00 | 8.33 | 0.00 | 0.00 | 失效 |
-| 消融：普通 `kNN`（裸查询去中心化键，未解耦） | 0 / 0 | 66.67 (`sim0=0.900`) | 25.00 (`0.542`) | 16.67 (`0.549`) | **16.67** (`0.557`) | **-50.00** |
-| **收敛回退：`QD-kNN-FactMem`（解耦 + 第 0 步门控）** | **0 / 0** | **50.00** (`sim0=0.900`) | **50.00** (`0.900`) | **50.00** (`0.900`) | **50.00** (`0.900`) | **0.00 (3.0× vs 普通)** |
-
-**表 20：`HeliosPay` 未见改写事实在 $`0 \to 4096`$ 长上下文下的四路线逐项消融（`Qwen3-4B`；跨架构 `Qwen2.5-3B` 见表 5）。**
-
-表 19、表 20 与图 18 揭示了事实性知识压缩的四项本质规律：
-1. **`Atomic-PreQuery` 实现精度与篇幅的双重突破**：用仅 23.5 词元的单条原子事实替代 156.0 词元整张卡片，不但上下文缩短 **6.6 倍**，五域未见改写事实均值反而从 78.67% 跃升至 **90.33%（+11.66 pp）**，域外拒答 100.0%，且在 `Qwen3-4B` 与 `Qwen2.5-3B` 的 4096 词元长上下文下均稳定达到 83.3%–100.0%（`Top-2` 在两架构 4096 词元下分别达 91.67% 与 100.0%）。这说明清除同域无关干扰项后，紧邻查询的单句事实显著减轻了冻结主干的上下文检索噪声；相反，人为构造符号缩写卡片会同时招致 BPE 切碎（压缩率仅 1.23×）与语义解析损失（准确率暴跌 -22.67 pp 至 56.00%）。
-2. **第 0 层连续表示对高熵零先验常量存在信息论瓶颈**：尽管 `Fact-CRSP Bank` 簇路由准确率达 91.7%、训练无 NaN 且最终 RMS 达 0.118，单体 $`L=32`$ 与分簇 $`L=4/8/16`$ 在 `HeliosPay` 上仅得 0.0%–8.3%，五域均值仅 2.0%，在 `Qwen2.5-3B` 上亦为 0.0%；同样，带 1.36M 参数的跨文档交叉注意力压缩器 `MemTok-Compressor`（参考 ICAE [[74]](#ref-74) / xRAG [[75]](#ref-75)）即使在已训练的域 A–D 上也仅为 0.0%（训练损失卡在 4.27）。这表明冻结 FFN 参数下，第 0 层连续向量擅长承载低熵行为与推理策略（`CRSP`），却难以无损注入未见过的高熵精确字面值。
-3. **流形对齐、影子流解耦与第 0 步门控共同解锁了 0 输入词元 `QD-kNN-FactMem`**：输出侧非参数记忆完全绕过了第 0 层输入压缩瓶颈，但三项设计缺一不可——（a）带文档前向建库键因与无文档推理状态流形错位而完全失效（0.0%–8.3%），改用裸查询自学习键 + 空提示去中心化后，空提示与域内查询余弦相似度清晰分离（0.257 vs. 0.900）；（b）普通裸查询 `kNN` 在长上下文下仍因主模型末层状态混入 4096 词元历史印记导致相似度塌缩（`0.900 → 0.541`，精度 `66.7% → 16.7%`），`Qwen2.5-3B` 上同样从 50.0% 跌至 16.67%；引入裸查询影子流解耦后，**`QD-kNN-FactMem` 在双架构全区间 $`0 \to 4096`$ 实现精确 0.00 pp 衰减**（`Qwen3-4B` 全程 50.0%、`sim0=0.900`；`Qwen2.5-3B` 全程 50.0%、`sim0=0.924`，4096 词元均达普通 `kNN` 的 **3.0 倍**），`v4.2 → v5.0` 仅需 3.22 秒零梯度重建即在 4096 词元达 50.0%（普通版仅 12.5%，提升 **4.0 倍**，旧版残留 0.0%）；（c）普通免路由全局五域 `kNN` 因续写步（$`t \ge 1`$）高频误触发令域外拒答崩塌至 4.17%（误触发率 98.3%），引入第 0 步事件门控后，免路由全局库域外拒答跃升 **+79.16 pp 至 83.33%**（误触发降 11.8× 至 8.3%），自动路由版域外拒答升至 **87.50%**（`Qwen2.5-3B` 达 **95.83%**、误触发 **0.0%**）。
-
-![图 18：四条模型无关事实压缩路线帕累托前沿、跨架构长上下文零衰减与无意图分流联合加载结果](figures/pfig18_converged_fact_and_universal_arch.png)
-
-**图 18：四条模型无关事实压缩路线对比与 `U-CRSP` 收敛验证。** **(a)** 五域事实准确率与注入词元数帕累托图：`Atomic-Top1`（23.5 词元，90.3%）与 0 词元 `QD-kNN`（54.0%）占据帕累托前沿，显著超越完整卡片（156 词元，78.7%）、符号卡片（56.0%）与第 0 层连续瓶颈（0–2%）；**(b)** $`0 \to 4096`$ 长上下文与 `Qwen2.5-3B` 跨架构对照：`Atomic-Top1/2` 与解耦 `QD-kNN` 实现零衰减，而普通 `kNN` 崩塌至 16.7%；**(c)** 查询前原子感知 `KV-PD` 在 27.2 词元无分流共载下规则提高 +20.9 pp，第 0 步门控将全局 `kNN` 域外拒答提高 +79.2 pp。
-
-### 6.3 长上下文（$`0 \to 4096`$）规则与事实联合执行收敛验证
-
-最后，表 21 在 `HeliosPay v4.2`（24 道多条件规则题 + 12 道改写常量事实题，共 36 题）上跨 $`L_{\text{ctx}} \in \lbrace 0, 1024, 2048, 4096\rbrace`$ 对比了全部规则与事实联合方案，直接揭示了系统位 vs. 查询前槽位放置及层深度分工对无意图分流共载的决定性影响：
-
-| 私有文档规则 + 事实联合方案（`HeliosPay v4.2`，$`N=36`$） | 注入文本 / 模块词元 | $`L_{\text{ctx}}=0`$ 规则/事实/总 (%) | $`1024`$ 规则/事实/总 (%) | $`2048`$ 规则/事实/总 (%) | $`4096`$ 规则/事实/总 (%) |
+| 私有文档规则与事实联合方案（`HeliosPay v4.2`，$`N=36`$） | 注入文本 / 模块词元 | $`L_{\text{ctx}}=0`$ 规则/事实/总 (%) | $`1024`$ 规则/事实/总 (%) | $`2048`$ 规则/事实/总 (%) | $`4096`$ 规则/事实/总 (%) |
 | :--- | :---: | :---: | :---: | :---: | :---: |
 | 冻结基座（未见性校验） | 0 / 0 | 0.0 / 0.0 / 0.0 | — | — | 0.0 / 0.0 / 0.0 |
 | 仅 `Micro-RAG` 短片段 / 完整常量卡片（`pre_query`） | 12–69 / 190 文本 | 0.0/83.3/27.8 ‖ 0.0/**100.0**/33.3 | 0.0/83.3/27.8 ‖ 0.0/91.7/30.6 | 0.0/83.3/27.8 ‖ 0.0/83.3/27.8 | 0.0/83.3/27.8 ‖ 0.0/83.3/27.8 |
 | 短上下文 `KV-PD`（$`L_{\text{kv}}=16/32`$，起点，无事实） | 0 / 16–32 KV | 50.0/8.3/36.1 ‖ **66.7**/16.7/50.0 | 0.0/0.0/0.0 ‖ 0.0/8.3/2.8 | 0.0/0.0/0.0 ‖ 0.0/8.3/2.8 | 0.0/0.0/0.0 ‖ 0.0/0.0/0.0 |
-| 短上下文 `KV-PD`（$`L_{\text{kv}}=16/32`$）+ `Micro-RAG`（分流） | 12.0 / 16–32 KV | 50.0/83.3/61.1 ‖ **66.7**/75.0/**69.4** | 0.0/83.3/27.8 ‖ 0.0/75.0/25.0 | 0.0/66.7/22.2 ‖ 0.0/66.7/22.2 | 0.0/83.3/27.8 ‖ 0.0/**91.7**/30.6 |
+| 短上下文 `KV-PD`（$`L_{\text{kv}}=16/32`$）+ 检索（意图分流） | 12.0 / 16–32 KV | 50.0/83.3/61.1 ‖ **66.7**/75.0/**69.4** | 0.0/83.3/27.8 ‖ 0.0/75.0/25.0 | 0.0/66.7/22.2 ‖ 0.0/66.7/22.2 | 0.0/83.3/27.8 ‖ 0.0/**91.7**/30.6 |
 | 消融：系统位卡片感知 `KV-PD`（无分流，80 步） | 186.0 / 16 KV | 33.3 / 83.3 / 50.0 | — | — | — |
-| 消融：系统位 `Atomic-Top1 KV-PD`（无分流，35 步） | 27.2 / 16 KV | 29.2 / 91.7 / 50.0 | — | — | — |
-| **收敛主方案：查询前原子感知 `KV-PD`（无分流，80 步）** | **27.2 / 16 KV** | **54.2 / 83.3 / 63.9**（OOD 87.5%） | — | — | — |
-| 消融：统一 `Rules-CRSP`（$`L=64`$）+ `Atomic-Top1 @ PreQuery` | 27.2 / 64 虚拟 | 0.0 / **100.0** / 33.3 | 0.0 / **100.0** / 33.3 | 0.0 / **100.0** / 33.3 | 0.0 / **100.0** / 33.3（OOD 91.7%） |
-| **长上下文前缀随机化 `KV-PD`（$`L_{\text{kv}}=32`$）+ `Micro-RAG`** | **12.0 / 32 KV** | 41.7 / 50.0 / 44.4 | **25.0 / 83.3 / 44.4** | **45.8 / 83.3 / 58.3** | **29.2 / 83.3 / 47.2** |
+| 消融：系统位单条事实 `KV-PD`（无分流，35 步） | 27.2 / 16 KV | 29.2 / 91.7 / 50.0 | — | — | — |
+| **主方案：微检索感知 `KV-PD`（无分流，80 步）** | **27.2 / 16 KV** | **54.2 / 83.3 / 63.9**（OOD 87.5%） | — | — | — |
+| 消融：第 0 层 `CRSP`（$`L=64`$）+ `Micro-RAG`（`pre_query`） | 27.2 / 64 虚拟 | 0.0 / **100.0** / 33.3 | 0.0 / **100.0** / 33.3 | 0.0 / **100.0** / 33.3 | 0.0 / **100.0** / 33.3（OOD 91.7%） |
+| **长上下文前缀随机化 `KV-PD`（$`L_{\text{kv}}=32`$）+ 检索** | **12.0 / 32 KV** | 41.7 / 50.0 / 44.4 | **25.0 / 83.3 / 44.4** | **45.8 / 83.3 / 58.3** | **29.2 / 83.3 / 47.2** |
 | 完整手册文本置于起点 / 查询前（关闭思考） | 726–738 / 0 | 29.2–41.7/100/52.8–61.1 ‖ 8.3/100/38.9 | — ‖ 8.3/100/38.9 | — ‖ 0.0/100/33.3 | **4.2**/100/36.1 ‖ **0.0**/100/33.3 |
 | 完整手册文本置于查询前（开启思考，745 s @ 4k） | 738.0 / 0 | 70.8 / 83.3 / 75.0 | — | — | **75.0** / 83.3 / **77.8** |
 
-**表 21：合成私有文档 `HeliosPay v4.2` 在 $`0 \to 4096`$ 长上下文下的规则与事实联合执行收敛对比（`Qwen3-4B`）。**
-
-表 21 与图 18(c) 的三项对照极具启发性：（1）**把原子事实从系统轮移至用户查询前（`pre_query`）彻底消除了无分流共载的规则损耗**——同样 80 步训练与 16 词元 `KV-PD`，系统位完整卡片感知版（186 词元）在 `HeliosPay` 上规则仅为 33.3%，而收敛版**查询前原子感知 `KV-PD`** 仅注入 **27.2 词元**（缩短 **6.8 倍**）便将规则推高至 **54.17%（+20.87 pp**，无损追平纯 `KV-PD` 单域上限 54.17%），事实保持 **83.33%**，总准确率提升 +13.89 pp 至 **63.89%**（域外拒答 87.5%）；同理，35 步欠收敛的系统位 `Atomic-Top1 KV-PD` 在五域上事实已达 **96.33%**（域 C/D/E 全 100%，总提示仅 125.1 词元），而规则仅 32.5%，说明充分收敛步数（80 步）与避开系统轮扰动二者同样关键。（2）**共挂载零干扰与第 0 层规则边界的双重验证**——在 `UnifiedCRSPEngine` 中将 64 向量 `Rules-CRSP` 与 27.2 词元 `Atomic-Top1` 同时置于 `pre_query` 且不做意图分流，`Atomic-Top1` 在全部四个长度（$`L=0, 1024, 2048, 4096`$）均取得 **100.0%** 事实准确率（域外拒答 91.67%），证实滑动虚拟词元与原子文本共载完全无干扰；但第 0 层 `Rules-CRSP` 在未见多条件私有规则上仍为 0.0%，与表 18b/表 21 的逐层 `KV-PD` 形成鲜明互补。（3）**长对话私有规则的恢复与权衡**——在 100 步训练中向 32 词元 `KV-PD` 随机混入 0–2048 词元无关历史（回复位置投影与全前向最大 logit 差 0.000000，损失由 2.51 降至 0.0060）后，1024/2048/4096 词元规则由短上下文版的 0.0% 恢复至 **25.0% / 45.8% / 29.2%**（4096 词元下为无思考完整手册 4.2% 的 **7.0 倍**），配合 `Micro-RAG` 总准确率达 44.4%–58.3%；若业务追求最高单次规则精度（66.7%）而允许隔离会话，则通过无历史独立子调用加载短上下文 `KV-PD` 仍是高效选择（36 题仅 26.3 秒，对比开启思考全文在 4096 词元需 745.0 秒）。
+**表 19：`HeliosPay v4.2` 在 $`0 \to 4096`$ 长上下文下的私有规则与事实联合执行消融（`Qwen3-4B`）。**
 
 ---
 
-## 7. 讨论、部署选型矩阵与局限性
+## 6. 场景三实验：未见字面事实的 `Micro-RAG`、`QD-kNN` 与路线消融
 
-### 7.1 面向九类部署场景的收敛选型矩阵
+本节面向场景三（预训练未见的高熵字面事实），系统对比四条完全不依赖位置编码修改的模型无关事实压缩路线，并通过跨架构复验确立 `Micro-RAG`（算法 3）与零输入词元回退 `QD-kNN` 的帕累托最优边界。对应脚本见 [`src/exp16_model_agnostic_fact_compression.py`](../src/exp16_model_agnostic_fact_compression.py) 与 [`src/exp16b_converged_universal_eval.py`](../src/exp16b_converged_universal_eval.py)。
 
-综合第 4 至第 6 节的主实验与组件消融结果，表 22 给出了基于 `U-CRSP` 统一框架的九类生产部署选型矩阵。在冻结主干多租户系统中，推荐的标准架构为：**前置长上下文原样保留于序列起点以实现 100% 前缀缓存共享**；随查询滑动的局部区中，**程序性策略与行为约束**采用算法 1 或算法 2 得到的低幅值分槽 `CRSP`（配合虚拟词元导出与 $`-10^9`$ 解码屏蔽），**未见精确常量事实**默认采用免训练的 `Atomic-PreQuery`（~23.5 词元）或在 0 输入词元硬约束下回退至 `QD-kNN-FactMem`，**多条件私有规范规则**则按延迟与对话长度需求选用自动路由查询前原子感知 `KV-PD`（配 4 词元增量补丁）、前缀随机化 `KV-PD` 或无历史子调用。
+### 6.1 四条模型无关事实压缩路线对比与 `QD-kNN` 消融
 
-| 部署场景与核心约束 | `U-CRSP` 收敛推荐方案 | 关键配置与工程契约 | 代表性实证结果 |
+我们在五域未见改写事实、24 道域外拒答题、版本热更新（`v4.2 → v5.0`）以及 $`0 \to 4096`$ 非重复长上下文上，统一评估了四类候选路线：精简文本注入（`Micro-RAG` 单条/双条原子检索、完整常量卡片与符号缩写卡片）、第 0 层分簇事实软提示（`Fact-CRSP`）、跨文档交叉注意力压缩器（`MemTok`，参考 ICAE [[74]](#ref-74) 与 xRAG [[75]](#ref-75)）以及输出侧非参数记忆（普通 `kNN` 与收敛 `QD-kNN`）。结果汇总于表 20、表 21 与图 18。
+
+| 模型无关事实记忆路线（`Qwen3-4B`，五域 52 题 + 24 域外题） | 注入文本 / 虚拟词元 | 训练梯度步 | 域 A–E 逐域事实准确率 (%) | 五域事实均值 (%) | 域外拒答 / 误触发 (%) | 延迟 (ms/题) | `v4.2→v5.0` 热更新 `L=0 / 4k`（旧残留） |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **主方案：`Micro-RAG` Top-1（算法 3）** | **23.5 / 0** | **0** | 91.7 / 70.0 / 90.0 / 100 / 100 | **90.33** (+11.7 pp) | **100.0** / — | **808.7** | 即时替换（0.0%） |
+| 主方案备份：`Micro-RAG` Top-2（算法 3） | 46.4 / 0 | 0 | 91.7 / 90.0 / 80.0 / 90.0 / 90.0 | 88.33 (+9.7 pp) | **100.0** / — | 832.3 | 即时替换（0.0%） |
+| 对照：完整常量卡片（`pre_query`） | 156.0 / 0 | 0 | 83.3 / 80.0 / 70.0 / 60.0 / 100 | 78.67 | **100.0** / — | 893.3 | 即时替换（0.0%） |
+| 消融：符号缩写卡片（`Symbolic Card`） | 126.7 / 0 | 0 | 50.0 / 80.0 / 60.0 / 30.0 / 60.0 | **56.00** (-22.7 pp) | **100.0** / — | 877.4 | — |
+| 消融：第 0 层分簇 `Fact-CRSP`（4×$`L=8`$） | 0 / 8 | 35–45 | 0.0 / 0.0 / 10.0 / 0.0 / 0.0 | **2.00** | **100.0** / — | 684.9 | 12.5 / 12.5（0.0%，352 s） |
+| 消融：记忆词元压缩器 `MemTok`（$`M=16`$） | 0 / 16 | 120 | 已见域 A–D 与未见域 E 均 0.0 | **0.00** | — | — | 12.5 / 0.0（0.0%，193 s） |
+| 消融：普通 `kNN`（自动路由，裸查询键） | 0 / 0 | 0 | 66.7 / 40.0 / 70.0 / 60.0 / 70.0 | 61.33 | 75.0 / — | 1408.8 | 50.0 / **12.5**（0.0%，22 s） |
+| 消融：普通 `kNN`（免路由全局库） | 0 / 0 | 0 | 66.7 / 50.0 / 60.0 / 40.0 / 60.0 | 55.33 | **4.17** / **98.3** | 1322.9 | — |
+| **零输入回退：`QD-kNN`（自动路由）** | **0 / 0** | **0** | 50.0 / 40.0 / 50.0 / 60.0 / 70.0 | **54.00** | **87.50** / **4.2** | 1903.7 | **50.0 / 50.0**（0.0%，**3.22 s**） |
+| **零输入回退：`QD-kNN`（免路由全局库）** | **0 / 0** | **0** | 50.0 / 40.0 / 60.0 / 30.0 / 60.0 | 48.00 | **83.33** (+79.2 pp) / **8.3** | 1692.3 | — |
+
+**表 20：四条模型无关事实压缩路线在五域未见改写事实、域外拒答与版本热更新上的对比。**
+
+| `HeliosPay` 长上下文事实消融（`Qwen3-4B`，$`N=12`$） | 注入文本 / 虚拟词元 | $`L_{\text{ctx}}=0`$ (%) | $`1024`$ (%) | $`2048`$ (%) | $`4096`$ (%) | 0 → 4096 衰减 (pp) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| 冻结基座（未见性校验） | 0 / 0 | 0.00 | 0.00 | 0.00 | 0.00 | — |
+| **主方案：`Micro-RAG` Top-1（算法 3）** | **27.2 / 0** | **91.67** | **83.33** | **83.33** | **83.33** | -8.34 |
+| **主方案备份：`Micro-RAG` Top-2（算法 3）** | **53.0 / 0** | **91.67** | **83.33** | **91.67** | **91.67** | **0.00** |
+| 对照：完整常量卡片（`pre_query`） | 186.0 / 0 | 83.33 | 91.67 | 83.33 | 91.67 | +8.34 |
+| 消融：符号缩写卡片（`Symbolic Card`） | 146.0 / 0 | 50.00 | 75.00 | 75.00 | 66.67 | +16.67 |
+| 消融：`Fact-CRSP` 单体 $`L=32`$ / 分簇 $`L=4/8/16`$ | 0 / 4–32 | 0.0 / 0.0 / 0.0 / 0.0 | 0.0 / 0.0 / 0.0 / 8.3 | 0.0 / 0.0 / 0.0 / 8.3 | 0.0 / 0.0 / 0.0 / 8.3 | 持续塌缩 |
+| 消融：记忆词元压缩器 `MemTok`（$`M=16`$） | 0 / 16 | 0.00 | — | — | 0.00 | 持续塌缩 |
+| 消融：普通 `kNN`（含文档建库键，流形失配） | 0 / 0 | 0.00 | 8.33 | 0.00 | 0.00 | 失效 |
+| 消融：普通 `kNN`（裸查询去中心化键，未解耦） | 0 / 0 | 66.67 (`sim0=0.900`) | 25.00 (`0.542`) | 16.67 (`0.549`) | **16.67** (`0.557`) | **-50.00** |
+| **零输入回退：`QD-kNN`（解耦 + 第 0 步门控）** | **0 / 0** | **50.00** (`sim0=0.900`) | **50.00** (`0.900`) | **50.00** (`0.900`) | **50.00** (`0.900`) | **0.00 (3.0× vs 普通)** |
+
+**表 21：`HeliosPay` 未见改写事实在 $`0 \to 4096`$ 长上下文下的四路线消融（`Qwen3-4B`）。**
+
+消融结果清晰揭示了未见字面事实记忆的三项规律：
+1. **单条 `Micro-RAG` 同时实现极限篇幅压缩与精度反超**：复用冻结主干自身隐藏状态的混合索引在五域 52 道改写事实题上达到 **98.1%** 的 Top-1 召回率，将平均注入篇幅压缩至 **23.5 词元**（较完整卡片缩短 **6.6 倍**，较完整文档缩短约 **25 倍**），并在去除同域其余无关常量干扰后将五域事实准确率较整张卡片反超 **+11.7 pp**（达 **90.3%**），同时维持 100% 域外拒答与 4096 词元长上下文稳定召回。反观人为压制的符号缩写卡片，因 BPE 分词器切碎分隔符与缩写词，不仅几乎未省词元（仅压缩 1.23 倍），反而造成显著语义解析退化。
+2. **第 0 层连续瓶颈无法无损编码高熵零先验常量**：即便分簇路由准确率超过九成、训练数值稳定，`Fact-CRSP` 与 1.36M 参数的跨文档 `MemTok` 在未见字面事实上的准确率仍徘徊于 0%–8.3%（`MemTok` 在已训练域上亦无法精确重构字面常量）。这从反面印证了低熵程序性策略与高熵精确字面事实在冻结主干上的本质鸿沟。
+3. **流形对齐、影子流解耦与第 0 步门控共同使零输入 `QD-kNN` 可用**：在输出侧非参数路径上，直接带文档前向建库因流形错位而完全失效；改用裸查询自学习键并经空提示去中心化后虽在短上下文生效，但仍面临长上下文历史印记漂移（4096 词元退化至 16.7%）与免路由全局库续写步误触发（域外拒答跌至 4.2%）两项瓶颈。收敛后的 `QD-kNN` 引入裸查询影子流与第 0 步事件门控后，在 $`0 \to 4096`$ 全区间实现**零衰减**（4096 词元达普通 `kNN` 的 **3.0 倍**，3.22 秒版本热更新在 4096 词元达普通版的 **4.0 倍**且无旧版残留），并将免路由全局库的域外拒答大幅修复至 **83.3%**。
+
+![图 18：四条模型无关事实压缩路线帕累托前沿、跨架构长上下文零衰减与无意图分流联合加载结果](figures/pfig18_converged_fact_and_universal_arch.png)
+
+**图 18：未见字面事实四路线消融与收敛验证。** **(a)** 五域帕累托前沿显示 `Micro-RAG`（Top-1，23.5 词元）与零输入 `QD-kNN` 占据最优边界，远超符号卡片与第 0 层连续压缩方法；**(b)** $`0 \to 4096`$ 长上下文与 `Qwen2.5-3B` 跨架构对比验证了 `Micro-RAG` 与 `QD-kNN` 的零衰减优势；**(c)** 微检索感知 `KV-PD` 在缩短 6.8× 文本的同时大幅提升无分流规则精度，第 0 步门控彻底修复全局 `kNN` 域外拒答。
+
+### 6.2 跨架构事实记忆泛化验证
+
+在不修改任何超参数或位置编码结构的前提下，表 22 将上述事实记忆方案直接迁移至另一代架构与精度的 `Qwen2.5-3B-Instruct`（36 层 `qwen2`，原生 FP16）。跨架构结果与 `Qwen3-4B` 高度一致：单条与双条 `Micro-RAG` 在 4096 词元长上下文下均达 **100.0%**，全面超越整张卡片与符号缩写；第 0 层 `Fact-CRSP` 依旧完全失效（0.0%）；普通 `kNN` 在 4096 词元明显衰减，而 `QD-kNN` 仅耗时 3.47 秒免梯度建库即在 `L=0` 与 `L=4096` 保持精确 **0.0 pp 衰减**，并在 24 道域外题上实现 **95.8%** 拒答率与 **0.0%** 误触发率。
+
+| `Qwen2.5-3B-Instruct` 跨架构事实记忆对比 | 注入文本 / 虚拟词元 | $`L_{\text{ctx}}=0`$ 事实准确率 (%) | $`L_{\text{ctx}}=4096`$ 事实准确率 (%) | 0 → 4096 衰减 (pp) | 域外拒答 / 误触发 (%) |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| 冻结基座（未见性校验） | 0 / 0 | 0.00 | 0.00 | — | — |
+| 完整常量卡片（`pre_query`） | 186.0 / 0 | 83.33 | 91.67 | +8.34 | — |
+| 符号缩写卡片（`Symbolic Card`） | 146.0 / 0 | 50.00 | 75.00 | +25.00 | — |
+| 第 0 层分簇 `Fact-CRSP`（$`L=8`$） | 0 / 8 | 0.00 | 0.00 | — | — |
+| 普通 `kNN`（裸查询去中心化键，未解耦） | 0 / 0 | 50.00 | **16.67** | **-33.33** | — |
+| **零输入回退：`QD-kNN`（解耦 + 第 0 步门控）** | **0 / 0** | **50.00** | **50.00** | **0.00** | **95.83 / 0.0** |
+| **主方案：`Micro-RAG` Top-1（算法 3）** | **27.2 / 0** | **91.67** | **100.00** | **+8.33** | — |
+| **主方案备份：`Micro-RAG` Top-2（算法 3）** | **53.6 / 0** | **100.00** | **100.00** | **0.00** | — |
+
+**表 22：`Qwen2.5-3B-Instruct`（`qwen2` 原生 FP16）上的跨架构事实记忆与 `QD-kNN` 复验。**
+
+---
+
+## 7. 讨论与局限性
+
+### 7.1 三类场景的工程部署选型准则
+
+综合第 4 至第 6 节的主实验与消融证据，表 23 给出面向冻结主干生产系统的三类场景收敛选型表。实际多租户推理引擎只需遵循一条统一原则：**前置共享上下文原封不动保留于序列起点，三类模块严格按各自信息边界分别挂载**——程序性策略走滑动分槽 `CRSP` 并以虚拟词元导出，未见私有规则走按域路由 `KV-PD` 并辅以 4 词元补丁，未见字面事实默认走查询前 `Micro-RAG`（仅在严格零输入预算下回退 `QD-kNN`）。
+
+| 注入场景 | 推荐主方案 | 关键配置与部署约束 | 备选与边界说明 |
 | :--- | :--- | :--- | :--- |
-| 程序性推理与格式约束的任意槽位多专家并发 | **算法 1（`KV-Inv-CRSP`）** + 组合安全分槽布局 | $`\lambda_{\text{feat}}=0`$，$`L=64`$，$`\rho_{\max}\in[0.035,0.050]`$，$`\lambda_{\text{null}}\in[0.05,0.50]`$；推理置查询前、约束置查询后 | `IFBench`（$`N=64`$）查询后 **53.1%**、420 词元噪声 **48.4%**；100 步完整轨迹 4k `MATH` **71.9%**；7.62B 4k **+29.5%** |
-| 无强化学习教师，仅有冻结基座与验证器 | **算法 2（`Two-Stage TF-CRSP`）对齐参考版** | $`L=64/128`$，在线阶段策略与 $`\pi_{\text{ref}}`$ 接收完全一致语境与占位向量 | 三种子 `IFEval` 查询前 $`72.92\pm 3.76\%`$、查询后 $`67.36\pm 6.10\%`$（+13.2 pp，KL 降 29.3×）；$`L=128`$ 噪声 37.5% |
-| 未见私有文档精确常量记忆（默认主推荐，跨任意模型） | **`Atomic-PreQuery`**（`Top-1` / `Top-2`，免外部嵌入模型） | 复用冻结主干隐藏向量混合路由，置 `pre_query`；文档修订即时替换条目 | 仅 **23.5 词元**（比卡片短 6.6×、比全文短 25×），五域未见事实 **90.33%**（+11.7 pp），OOD **100%**；`Qwen2.5-3B` 4k **100%** |
-| 严禁增加输入词元与虚拟词元的 0 梯度事实记忆 | **`QD-kNN-FactMem`**（裸查询影子流 + 第 0 步事件门控） | 一次前向建库、空提示去中心化、独立校准 $`\tau_0`$，支持自动路由或免路由全局库 | 双架构 $`0 \to 4096`$ 精确 **0.0 pp 衰减**（50.0%，3.0× 普通 kNN）；全局 OOD 拒答 **83.3%**（+79.2 pp）；3.22 s 热更新 4k 50.0% |
-| 私有文档多条件规则 + 常量事实无分流共载与版本更新 | **自动路由查询前原子感知 `KV-PD`** + 4 词元增量补丁 | 每域独立 $`L_{\text{kv}}=16/32`$，训练 50% 在 `pre_query` 混入 `Atomic-Top1`（80 步） | 仅 27.2 文本词元下 `HeliosPay` 规则 **54.2%**（+20.9 pp vs. 系统卡片版）、事实 **83.3%**、总 **63.9%**；4 词元补丁 57 s 旧版错误 0.0% |
-| 固定起点高速蒸馏与短/长上下文程序性拼接 | 完整轨迹 `KV-PD`（真实文本初始化 + 完整轨迹过滤） | $`L_{\text{kv}}=8/16`$，AdamW，保留 `</think>` + EOS（BOS 汇聚架构置 BOS 后） | 72.3 s 完成（2.71× 提速）；完整轨迹六项均值 +9.03 pp（59.55%）；全排列跨度 $`\le 0.4\text{ pp}`$ |
-| 多专家物理布局与防干扰规范 | 推理置 `pre_query` + 约束置 `post_query`，或全置长历史后 `pre_query` | 禁止高幅值模块置于长历史之前（`start` / `post_system`），避免 `post_query` 堆叠 | 4k 分槽三基准高于互换 +9.72 pp（`MATH` +25.0 pp）；高幅值置历史后回升 +160.7 pp |
-| 长对话（$`\ge 1024`$ 词元）私有规则与事实兼顾 | 前缀随机化 `KV-PD` + `Atomic-PreQuery`，或独立子调用加载短上下文 `KV-PD` | 按延迟与精度权衡：单会话低延迟（25–46% 规则）vs. 隔离子调用高精（66.7% 规则） | 前缀随机化将 1k/2k/4k 规则从 0.0% 恢复至 25.0%/45.8%/29.2%（7× 无思考全文），事实持续 83.3%–100.0% |
-| 标准词元 ID 引擎的高并发多租户服务 | 虚拟词元 `safetensors` 导出 + 滑动 `CRSP` + $`-10^9`$ 输出屏蔽 | 屏蔽全部虚拟词元与填充位，保留共享前缀原封不动 | 导出 logit 误差 **0.000000**；vLLM 16–32 租户命中率 **99.64% vs. 0.0%**，TTFT 降 **16.0×–16.3×**，吞吐升 **9.0×–13.5×**，泄漏 0 次 |
+| **场景一：程序性策略**（推理策略与格式约束） | **滑动低幅值 `CRSP`** + 虚拟词元导出 | 算法 1（有教师/归档 `KV-PD`，$`\lambda_{\text{feat}}=0`$）或算法 2（无教师，在线对齐参考）；$`\rho_{\max}\in[0.035,0.050]`$；推理置 `pre_query`、约束置 `post_query`；共享词嵌入须设 $`-10^9`$ 输出屏蔽 | 仅当固定起点、无多租户前缀缓存共享需求时，可直接部署完整轨迹 `KV-PD` |
+| **场景二：未见私有规则**（多条件企业业务逻辑） | **按域自动路由 `KV-PD`** + 4 词元增量补丁 | 单域独立存储、禁止多域直接拼接；训练时在 `pre_query` 混入单条 `Micro-RAG` 实现无分流共载；条款修订追加 4 词元补丁 | 长对话下按延迟与精度权衡选用前缀随机化 `KV-PD` 或无历史隔离子调用；强 BOS 汇聚架构应置于 BOS 之后 |
+| **场景三：未见字面事实**（高熵精确常量） | **查询前 `Micro-RAG`（算法 3）** | 复用冻结主干隐藏状态做混合两级路由，仅注入 Top-1/Top-2 单句原子事实至 `pre_query`；版本升级原地替换条目 | 严禁增加任何输入词元时回退至零输入 **`QD-kNN`**（裸查询影子流 + 第 0 步事件门控） |
 
-**表 22：基于 `U-CRSP` 统一框架的九类生产部署场景收敛选型表。**
+**表 23：面向冻结大语言模型三类模块化注入场景的收敛部署选型表。**
 
 ### 7.2 局限性与后续工作
 
-尽管 `U-CRSP` 已在三类跨代架构、五域未见私有文档与真实 vLLM 服务引擎上得到充分验证，仍存在四项明确边界与后续方向：（1）**超大参数量与强 BOS 汇聚架构的系统验证**：当前完整长上下文与事实记忆消融覆盖 3.09B（`Qwen2.5-3B`）、4B（`Qwen3-4B`）与 7.62B（`Eurus-2-7B` 非共享词嵌入）三类主干，未来需在 14B–72B 稠密与 MoE 模型及强依赖序列起始符（BOS）注意力汇聚的架构（如 Llama-3.1，其前置 `KV-PD` 应置于 BOS 之后或直接使用滑动 `CRSP`）上完成系统缩放实测；（2）**0 输入词元 `QD-kNN-FactMem` 的改写泛化与生成延迟**：虽然 `QD-kNN-FactMem` 解决了长上下文衰减与域外误触发问题，但受限于自学习合成问法的覆盖度，其五域改写事实均值（54.0%）仍低于仅用 23.5 词元的 `Atomic-PreQuery`（90.33%），且双流锁步解码使单题延迟高于标准解码；通过多样性自学习数据扩增与批处理化稀疏近邻检索进一步缩小精度与速度差距值得探索；（3）**纯验证器无教师路径的抗噪上限与长对话私有规则容量**：无强化学习教师条件下算法 2 在 420 词元检索噪声中的表现（$`L=128`$ 为 37.50%）仍低于算法 1（48.44%），且 32 词元前缀随机化 `KV-PD` 在恢复长对话规则的同时在 $`L=0`$ 处存在容量折中（66.7% → 41.7%），扩大键值容量（$`L_{\text{kv}}=64/128`$）与混合查询前原子感知+前缀随机化联合训练是直接的改进方向；（4）**多机分布式服务集成**：当前已在单卡 L4 的 vLLM 0.34.0 上实测滑动虚拟词元的多租户前缀缓存收益，将 `UnifiedCRSPEngine` 的自动路由原子检索、查询前原子感知 `KV-PD` 与滑动 `CRSP` 整合至多卡分布式集群并开展异构流量混合压测留待后续工程推进。
+本文仍有四项局限有待后续深入：（1）当前完整长上下文与事实记忆消融覆盖 3B、4B 与 7.62B 三套跨代主干，14B–72B 更大稠密与 MoE 模型上的 `CRSP`/`KV-PD` 缩放规律，以及强 BOS 注意力汇聚架构（如 Llama-3.1）上将 `KV-PD` 置于 BOS 之后的系统优化仍需进一步验证；（2）零输入回退 `QD-kNN` 虽消除了长上下文衰减与域外误触发，但受限于自学习问答对的改写覆盖度，其召回上限仍低于 `Micro-RAG`，且双流锁步解码带来额外时延，后续可结合多样化自学习扩增与批量近邻检索进一步优化；（3）纯验证器无教师路径（算法 2）在强检索噪声下的绝对表现仍略逊于算法 1，且 32 词元前缀随机化 `KV-PD` 在短上下文处存在容量折中，扩大键值容量并与查询前微检索感知训练结合是直接改进方向；（4）当前多租户前缀缓存实测在单卡 L4 的 vLLM 引擎上完成，将 `CRSP`、按域路由 `KV-PD` 与 `Micro-RAG` 整合至多卡分布式集群并开展异构混合流量压测留待后续工程推进。
 
 ---
 
 ## 8. 相关工作
 
-**后训练压缩与低维适配。** 已有研究表明，强化学习后训练的有效参数变化大多集中在低维子空间或稀疏子网络中：低秩适配（LoRA [[6]](#ref-6)）在多种后训练场景下接近全参数微调 [[40]](#ref-40)，单层微调 [[41]](#ref-41)、稀疏子网络 [[42]](#ref-42)、极低维适配器 [[43]](#ref-43) 以及稀疏随机梯度下降 [[44]](#ref-44) 也能恢复大部分强化学习增益。这为在冻结主干外部以紧凑连续表示承载程序性专家能力提供了理论与实证依据。
+**后训练低维适配与多专家整合。** 已有研究表明强化学习后训练的有效参数变化主要集中在低维子空间或稀疏子网络：低秩适配 [[6]](#ref-6)[[40]](#ref-40)、单层微调 [[41]](#ref-41)、稀疏子网络 [[42]](#ref-42)、极低维适配器 [[43]](#ref-43) 与稀疏随机梯度下降 [[44]](#ref-44) 均可恢复大部分强化学习增益。多专家整合方面，序列级蒸馏 [[8]](#ref-8)、大规模推理蒸馏 [[45]](#ref-45) 与同策略蒸馏 [[46]](#ref-46)[[47]](#ref-47)[[48]](#ref-48) 推进了策略迁移，而多教师蒸馏 [[1]](#ref-1)[[2]](#ref-2) 与权重合并方法 [[3]](#ref-3)[[4]](#ref-4)[[49]](#ref-49)[[50]](#ref-50) 需修改主干权重且易引起域外退化 [[5]](#ref-5)[[51]](#ref-51)。本文在严格冻结主干的前提下通过外部模块化表示实现自由增删。
 
-**后训练蒸馏与多专家整合。** 序列级知识蒸馏 [[8]](#ref-8) 与大规模推理蒸馏（DeepSeek-R1 [[45]](#ref-45)）通过教师轨迹迁移推理能力；同策略蒸馏进一步在学生自生成轨迹上对齐教师分布（包括自生成纠错蒸馏 [[46]](#ref-46)、MiniLLM [[47]](#ref-47) 与在线分布蒸馏 [[48]](#ref-48)）。多教师同策略蒸馏（MOPD [[1]](#ref-1)[[2]](#ref-2)）与权重合并方法（Model Soups [[49]](#ref-49)、任务算术 [[3]](#ref-3)、TIES [[4]](#ref-4) 与 DARE [[50]](#ref-50)）将多个专家写入同一份权重，新增能力需重新整合且容易损害域外泛化 [[5]](#ref-5)[[51]](#ref-51)。本文在严格冻结主干条件下将各专家保持于独立的外部模块。
+**连续提示、键值适配与推理服务。** 外部连续参数可注入词嵌入层 [[52]](#ref-52)、逐层键值缓存 [[53]](#ref-53) 或中间表示 [[54]](#ref-54)，并已应用于软提示蒸馏 [[55]](#ref-55)[[56]](#ref-56)[[57]](#ref-57)[[58]](#ref-58)、自学习长上下文键值压缩 [[59]](#ref-59) 与软预填充组合 [[60]](#ref-60)。适配器与提示组合工作包括权重/注意力混合 [[61]](#ref-61)[[62]](#ref-62)[[63]](#ref-63)[[64]](#ref-64)[[65]](#ref-65)[[66]](#ref-66) 与输入空间任务提示组合 [[37]](#ref-37)[[67]](#ref-67)[[68]](#ref-68)[[69]](#ref-69)；推理服务方面，Punica [[70]](#ref-70)、S-LoRA [[71]](#ref-71)、PreFT [[72]](#ref-72) 及投机解码 [[38]](#ref-38)[[39]](#ref-39) 持续优化多租户吞吐。本文打通了逐层 `KV-PD` 代理向任意槽位 `CRSP` 的纯输出逆向蒸馏，并在真实 vLLM 引擎上验证了滑动槽位的前缀缓存共享收益。
 
-**连续提示微调与键值缓存适配。** 连续参数可注入输入词嵌入（Prompt Tuning [[52]](#ref-52)）、逐层键值缓存（Prefix-Tuning [[53]](#ref-53)）或中间隐状态（ReFT [[54]](#ref-54)）。PromptKD [[55]](#ref-55)、特权上下文软提示蒸馏 [[56]](#ref-56)、动态提示微调（DDPT [[57]](#ref-57)）与安全软提示蒸馏 [[58]](#ref-58) 探索了软提示在蒸馏和推理中的应用；键值缓存压缩方面，Cartridges [[59]](#ref-59) 通过自学习压缩长上下文，Hypertune [[60]](#ref-60) 训练可共存加载的键值前缀。本文统一了逐层 `KV-PD` 加速、纯输出分布逆向 `CRSP`（算法 1）与无教师两阶段对齐参考优化（算法 2），并系统验证了任意槽位与 8192 词元长上下文机理。
-
-**非参数事实记忆与上下文压缩。** 针对事实性知识压缩，非参数近邻语言模型（kNN-LM [[73]](#ref-73)）通过在输出端插值隐藏状态近邻分布免梯度注入长尾与新域知识，而语境自编码器（ICAE [[74]](#ref-74)）与极简单词元投影（xRAG [[75]](#ref-75)）尝试用少量连续记忆词元替代检索文档；同时，上下文词表示几何分析 [[76]](#ref-76) 揭示了预训练 Transformer 隐藏空间普遍存在的强各向异性。本文在完全未见的私有企业文档基准上对这几类路线开展了统一受控对比，定量揭示了第 0 层连续压缩器在高熵零先验常量上的瓶颈，并提出免外部嵌入模型的 `Atomic-PreQuery` 与结合空提示去中心化、裸查询影子流解耦及第 0 步事件门控的 `QD-kNN-FactMem`，有效消除了长上下文漂移与免路由域外误触发。
-
-**模块化组合、持续学习与推理服务。** 适配器组合常见方案包括权重合并（LoraHub [[61]](#ref-61)、LoRA Soups [[62]](#ref-62)）与路由门控混合（AdapterFusion [[63]](#ref-63)、X-LoRA [[64]](#ref-64)、MoE 轻量微调 [[65]](#ref-65) 与模块化 MoE 后训练 [[66]](#ref-66)）；输入空间中的 APT [[67]](#ref-67)、ATTEMPT [[68]](#ref-68)、渐进提示 [[37]](#ref-37) 与技能新词嵌入 [[69]](#ref-69) 研究了任务级提示组合。服务系统方面，Punica [[70]](#ref-70) 与 S-LoRA [[71]](#ref-71) 优化多租户 LoRA 批处理，PreFT [[72]](#ref-72) 研究仅预填充适配，EAGLE-3 [[38]](#ref-38) 与 DFlash [[39]](#ref-39) 推进了投机解码加速。本文提出的 `U-CRSP` 将模块化组合推进至数千词元复杂长上下文的任意槽位部署，并在真实 vLLM 引擎上实证了跨租户前缀缓存共享的量级提速。
+**非参数事实记忆与上下文压缩。** 面向长尾与私有事实记忆，近邻语言模型（kNN-LM [[73]](#ref-73)）在输出端插值隐藏状态近邻分布，语境自编码器（ICAE [[74]](#ref-74)）与极简单词元映射（xRAG [[75]](#ref-75)）探索以连续记忆词元压缩检索文本，而上下文表示几何分析 [[76]](#ref-76) 揭示了预训练隐空间的显著各向异性。本文在完全未见的私有企业规范基准上系统对比了四类模型无关路线，明确了第 0 层连续压缩在高熵常量上的容量边界，并提出免外部嵌入模型的查询前 `Micro-RAG` 与消除长上下文漂移及域外误触发的 `QD-kNN`。
 
 ---
 
 ## 9. 结论
 
-本文围绕严格冻结大语言模型的模块化持续适配与多租户服务问题，提出并实现了架构无关的统一滑动槽位注入框架 **`U-CRSP`**（[`src/universal_crsp.py`](../src/universal_crsp.py)），并围绕表示深度、离线构造路径、槽位布局、模型无关事实压缩与部署导出五大核心组件开展了系统消融与替代方案对比。
-
-主实验与消融结果共同确立了冻结主干上模块化的清晰分工规律：**低熵程序性策略与行为约束**适合由经算法 1 或算法 2 构造、受范数上限与对称非目标损失约束的第 0 层低幅值滑动虚拟词元承载，按推理置 `pre_query`、格式约束置 `post_query` 的分槽布局随查询移动，在 0 至 8192 词元长上下文与跨架构（4B 与 7.62B 非共享词嵌入）上保持稳健，并通过 `safetensors` 导出与 $`-10^9`$ 解码屏蔽在真实 vLLM 多租户引擎上实现 99.64% 前缀缓存命中率、16.0×–16.3× 首词元延迟降低与 9.0×–13.5× 吞吐提升；**高熵未见私有常量事实**不宜强行压入第 0 层连续瓶颈，而应默认采用免训练且仅占 23.5 词元的 `Atomic-PreQuery`（五域未见事实均值 90.33%，`Qwen2.5-3B` 4096 词元达 100.0%），并在严禁增加输入词元的受限场景下无缝回退至解耦第 0 步门控的 `QD-kNN-FactMem`（双架构 0–4096 词元零衰减、免路由域外拒答提升 +79.2 pp）；**多条件未见私有规则**则由自动路由查询前原子感知 `KV-PD`（仅 27.2 词元即可无分流共载，规则提升 +20.9 pp）与 4 词元增量补丁承担。该统一框架为在单一冻结大语言模型上同时实现持续专家集成、无遗忘私有知识管理、长上下文稳定推理与高并发多租户服务提供了完整的实证依据与工程蓝图。
+本文围绕严格冻结大语言模型的模块化持续适配问题，将外部注入任务清晰归类为**程序性策略**、**未见私有规则**与**未见字面事实**三类场景，提出并系统消融了与之匹配的统一滑动槽位框架。大量跨规模、跨架构、长上下文及真实多租户服务实测表明：低熵程序性策略适合由滑动低幅值 `CRSP`（配算法 1、算法 2 与虚拟词元导出）分槽承载，从而在长上下文与高并发多租户前缀缓存共享上取得显著优势；预训练未见的多条件私有规则需由按域路由的逐层 `KV-PD` 承接，并借助微检索感知共载与 4 词元增量补丁实现无遗忘持续演进；高熵未见字面事实则不宜强行压入连续瓶颈，而应默认由免外部嵌入模型的查询前 `Micro-RAG`（算法 3）以极短单句精准注入，并在零输入词元硬约束下回退至解耦门控的 `QD-kNN`。该三分框架为冻结主干的模块化持续学习与生产级多租户部署提供了清晰、严谨且跨架构通用的方法论。
 
 ---
 
