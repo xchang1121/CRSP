@@ -16,7 +16,7 @@
 
 现有适配路线在同时满足上述要求时各有局限。权重空间整合方法（如任务算术 [[3]](#ref-3)、TIES 权重合并 [[4]](#ref-4) 与多教师同策略蒸馏 MOPD [[1]](#ref-1)）直接改写主干参数，新增能力需重新整合且易导致旧域遗忘与通用能力退化 [[5]](#ref-5)。低秩适配器（LoRA [[6]](#ref-6)）虽将各任务权重隔离，但在多租户并发挂载不同适配器时，每层解码均引入额外矩阵运算，显著拉高延迟并压低吞吐。在外部提示路线中，将连续参数固定在序列起点既会在数千词元长上下文中因位置距离与注意力稀释而衰减，又会因起点词元分叉击穿推理引擎的前缀缓存共享；同时，现有方法往往试图用单一连续向量同时承载推理策略、私有逻辑与精确字面常量，忽视了不同信息形态在冻结主干上的表示边界。
 
-本文围绕**“向冻结模型注入什么内容”**这一核心问题，通过跨模型与跨语境的受控实验，将模块化注入划分为三类具有清晰容量边界的场景（表 1），并据此构建统一的滑动槽位注入框架（图 1）：
+本文围绕“**向冻结模型注入什么内容**”这一核心问题，通过跨模型与跨语境的受控实验，将模块化注入划分为三类具有清晰容量边界的场景（表 1），并据此构建统一的滑动槽位注入框架（图 1）：
 
 | 注入场景 | 信息特征与先验覆盖 | 第 0 层软提示（`CRSP`） | 逐层键值（`KV-PD`） | 本文收敛主方案 |
 | :--- | :--- | :---: | :---: | :--- |
@@ -82,14 +82,17 @@
 ```
 
 ```math
-\mathcal{L}_{\text{RB-CE}}(\mathbf{P}_j) = \mathbb{E}_{(x,y) \sim \mathcal{D}_j} \left[ \frac{1}{\lvert y \rvert} \sum_{t=1}^{\lvert y \rvert} \left( -\sum_{v \in \mathcal{V}_K(t)} p_{\theta_j}(v \mid x, y_{\lt t}) \log p_{\theta_0,\mathbf{P}_j}(v \mid x, y_{\lt t}) - r_j(t) \log \Big(1 - \sum_{v \in \mathcal{V}_K(t)} p_{\theta_0,\mathbf{P}_j}(v \mid x, y_{\lt t})\Big) \right) \right] \qquad \text{(6)}
+\begin{aligned}
+\mathcal{L}_{\text{RB-CE}}(\mathbf{P}_j) &= \mathbb{E}_{(x,y) \sim \mathcal{D}_j} \Bigg[ \frac{1}{\lvert y \rvert} \sum_{t=1}^{\lvert y \rvert} \bigg( -\sum_{v \in \mathcal{V}_K(t)} p_{\theta_j}(v \mid x, y_{\lt t}) \log p_{\theta_0,\mathbf{P}_j}(v \mid x, y_{\lt t}) \\
+&\qquad\qquad - r_j(t) \log \Big(1 - \sum_{v \in \mathcal{V}_K(t)} p_{\theta_0,\mathbf{P}_j}(v \mid x, y_{\lt t})\Big) \bigg) \Bigg]
+\end{aligned} \qquad \text{(6)}
 ```
 
 对于具备显式思考段的推理模型，训练前执行**完整轨迹过滤**（仅保留包含完整思考标签且正常输出终止符 EOS 的样本），防止定长截断破坏停止信号；前向计算仅在有监督的回复位置执行词表头（`lm_head`）投影，在不引入数值误差的前提下省去前置长上下文的大规模词表显存开销。
 
 针对不同的离线监督条件，`CRSP` 提供两条高效构造算法（[`src/exp8_kv_inversion_and_tf_cr_sp.py`](../src/exp8_kv_inversion_and_tf_cr_sp.py)、[`src/exp14_crsp_fixes_and_sensitivity.py`](../src/exp14_crsp_fixes_and_sensitivity.py)）：
 
-1. **算法 1：基于纯输出分布的键值逆向蒸馏（`KV-Inv-CRSP`）**。逐层键值缓存 `KV-PD`（第 2.3 节式 (13)）直接接收各层一阶梯度，训练速度远高于跨全网反传的第 0 层软提示，但受旋转位置编码 [[7]](#ref-7) 约束只能固定于起点。算法 1 以 `KV-PD` 作为高效中间代理（或直接使用已归档的 `KV-PD` 而无需原教师），由其在起点生成完整轨迹并缓存 Top-$`K`$ 输出分布 $`p_{\theta_0,\mathbf{Z}_{\text{KV}}}(\cdot \mid \varnothing)`$，随后在多槽位上**仅对齐最终输出分布**（式 (7)，默认不施加中间层特征对齐 $`\lambda_{\text{feat}}=0`$）：
+1. **算法 1：基于纯输出分布的键值逆向蒸馏（`KV-Inv-CRSP`）**。逐层键值缓存 `KV-PD`（第 2.3 节式 (11)）直接接收各层一阶梯度，训练速度远高于跨全网反传的第 0 层软提示，但受旋转位置编码 [[7]](#ref-7) 约束只能固定于起点。算法 1 以 `KV-PD` 作为高效中间代理（或直接使用已归档的 `KV-PD` 而无需原教师），由其在起点生成完整轨迹并缓存 Top-$`K`$ 输出分布 $`p_{\theta_0,\mathbf{Z}_{\text{KV}}}(\cdot \mid \varnothing)`$，随后在多槽位上**仅对齐最终输出分布**（式 (7)，默认不施加中间层特征对齐 $`\lambda_{\text{feat}}=0`$）：
 
 ```math
 \mathcal{L}_{\text{KV-Inv}}(\mathbf{P}) = \mathbb{E}_{(s,\mathcal{C}) \sim q_{\text{slot}}} \Big[ \mathcal{L}_{\text{RB-CE}}\big(p_{\theta_0,\mathbf{P}}(\cdot \mid s,\mathcal{C}) \, \Vert \, p_{\theta_0,\mathbf{Z}_{\text{KV}}}(\cdot \mid \varnothing)\big) \Big] + \lambda_{\text{inv}}\, \mathcal{L}_{\text{inv}}(\mathbf{P}) \qquad \text{(7)}
@@ -101,50 +104,46 @@
 \min_{\mathbf{P}} \frac{1}{N_{\text{layer}}} \sum_{\ell=1}^{N_{\text{layer}}} \left( \frac{\Vert \mathbf{K}^{(\ell)}(\mathbf{P}) - \mathbf{K}_{\text{tgt}}^{(\ell)}\Vert_F^2}{\Vert \mathbf{K}_{\text{tgt}}^{(\ell)}\Vert_F^2} + \frac{\Vert \mathbf{V}^{(\ell)}(\mathbf{P}) - \mathbf{V}_{\text{tgt}}^{(\ell)}\Vert_F^2}{\Vert \mathbf{V}_{\text{tgt}}^{(\ell)}\Vert_F^2} \right) \qquad \text{(8)}
 ```
 
-```text
-Algorithm 1: 基于纯输出分布的键值逆向蒸馏（KV-Inv-CRSP）
-输入: 冻结主干 f_{θ0}, 源前置键值缓存 Z_KV, 无标注提示集 X, 槽位分布 q_slot,
-      向量数 L, 均方根范数上限 ρ_max, 权重 λ_inv, λ_null
-输出: 任意槽位软提示 P* ∈ R^{L × d}
-
-1:  在序列起点挂载 Z_KV 驱动 f_{θ0} 对 X 生成或重打分完整轨迹，缓存每步 Top-K 输出分布 p_{θ0, Z_KV}(· | ∅)
-2:  用任务相关的真实词元嵌入初始化 P ∈ R^{L × d}
-3:  for step = 1, ..., T_opt do
-4:      采样小批量轨迹 (x, y) 与语境槽位 (s, C) ~ q_slot
-5:      计算无语境参考分布 p_ref = sg[p_{θ0,P}(· | ∅)] 与当前语境分布 p_ctx = p_{θ0,P}(· | s, C)
-6:      按式 (7) 计算损失，按需加入共存占位向量与非目标保持项 λ_null · L_null(P)
-7:      仅在回复位置投影并反向更新 P，逐行裁剪范数: p_i ← p_i · min(1, ρ_max / RMS(p_i))
-8:  end for
-9:  return P*
-```
+> **算法 1：基于纯输出分布的键值逆向蒸馏（`KV-Inv-CRSP`）**
+> **输入**：冻结主干 $`f_{\theta_0}`$，源前置键值缓存 $`\mathbf{Z}_{\text{KV}}`$，无标注提示集 $`\mathcal{X}`$，槽位分布 $`q_{\text{slot}}`$，向量数 $`L`$，均方根范数上限 $`\rho_{\max}`$，权重 $`\lambda_{\text{inv}}, \lambda_{\text{null}}`$
+> **输出**：任意槽位软提示 $`\mathbf{P}^\star \in \mathbb{R}^{L \times d}`$
+> 1. 在序列起点挂载 $`\mathbf{Z}_{\text{KV}}`$ 驱动 $`f_{\theta_0}`$ 对 $`\mathcal{X}`$ 生成或重打分完整轨迹，缓存每步 Top-$`K`$ 输出分布 $`p_{\theta_0,\mathbf{Z}_{\text{KV}}}(\cdot \mid \varnothing)`$；
+> 2. 用任务相关的真实词元嵌入初始化 $`\mathbf{P} \in \mathbb{R}^{L \times d}`$；
+> 3. 对 $`\text{step} = 1, \dots, T_{\text{opt}}`$ 执行迭代：
+>    - 采样小批量轨迹 $`(x, y)`$ 与语境槽位 $`(s, \mathcal{C}) \sim q_{\text{slot}}`$；
+>    - 计算无语境参考分布 $`p_{\text{ref}} = \text{sg}[p_{\theta_0,\mathbf{P}}(\cdot \mid \varnothing)]`$ 与当前语境分布 $`p_{\text{ctx}} = p_{\theta_0,\mathbf{P}}(\cdot \mid s, \mathcal{C})`$；
+>    - 按式 (7) 计算逆向与一致性损失，按需加入共存占位向量与非目标保持项 $`\lambda_{\text{null}} \mathcal{L}_{\text{null}}(\mathbf{P})`$；
+>    - 仅在回复位置投影并反向更新 $`\mathbf{P}`$，逐行裁剪范数 $`\mathbf{p}_i \leftarrow \mathbf{p}_i \cdot \min\big(1,\, \rho_{\max} / \text{RMS}(\mathbf{p}_i)\big)`$；
+> 4. 返回收敛后的 $`\mathbf{P}^\star`$。
 
 2. **算法 2：无教师两阶段对齐参考构造（`Two-Stage TF-CRSP`）**。当仅有冻结基座与程序化验证器 $`R(x, y) \in [0, 1]`$ 时，先在基座采样筛选的正确轨迹 $`\mathcal{D}_{\text{win}}`$ 上执行带基座 KL 约束的多槽自举热启动（式 (9)）；再以热启动参数 $`\mathbf{P}_{\text{S1}}`$ 为初值与固定参考策略 $`\pi_{\text{ref}}`$，开展多槽在线组相对策略优化 GRPO [[10]](#ref-10)（式 (10)）。在线阶段要求策略模型与 $`\pi_{\text{ref}}`$ 接收完全一致的语境及共存占位向量，防止参考分布错位引发优化发散：
 
 ```math
-\mathcal{L}_{\text{Stage1}}(\mathbf{P}) = \mathbb{E}_{(x,y)\sim\mathcal{D}_{\text{win}},\, (s,\mathcal{C})\sim q_{\text{slot}}}\Big[\mathcal{L}_{\text{NLL}}(\mathbf{P}; s,\mathcal{C}) + \beta_{\text{base}}\, D_{\text{KL}}\big(p_{\theta_0}(\cdot \mid s,\mathcal{C}) \, \Vert \, p_{\theta_0,\mathbf{P}}(\cdot \mid s,\mathcal{C})\big)\Big] + \lambda_{\text{inv}}\, \mathcal{L}_{\text{inv}}(\mathbf{P}) \qquad \text{(9)}
+\begin{aligned}
+\mathcal{L}_{\text{Stage1}}(\mathbf{P}) &= \mathbb{E}_{(x,y)\sim\mathcal{D}_{\text{win}},\, (s,\mathcal{C})\sim q_{\text{slot}}}\Big[\mathcal{L}_{\text{NLL}}(\mathbf{P}; s,\mathcal{C}) \\
+&\qquad + \beta_{\text{base}}\, D_{\text{KL}}\big(p_{\theta_0}(\cdot \mid s,\mathcal{C}) \, \Vert \, p_{\theta_0,\mathbf{P}}(\cdot \mid s,\mathcal{C})\big)\Big] + \lambda_{\text{inv}}\, \mathcal{L}_{\text{inv}}(\mathbf{P})
+\end{aligned} \qquad \text{(9)}
 ```
 
 ```math
-\mathcal{L}_{\text{Stage2}}(\mathbf{P}) = -\mathbb{E}_{(s,\mathcal{C}),\, \lbrace y_i\rbrace_{i=1}^G} \left[ \frac{1}{G} \sum_{i=1}^{G} \frac{1}{\lvert y_i \rvert} \sum_{t=1}^{\lvert y_i \rvert} \min\Big( r_{i,t} \hat{A}_i,\, \text{clip}(r_{i,t}, 1-\epsilon, 1+\epsilon)\hat{A}_i \Big) - \beta_{\text{kl}}\, D_{\text{KL}}\big(p_{\theta_0,\mathbf{P}} \, \Vert \, \pi_{\text{ref}}\big) \right] \qquad \text{(10)}
+\begin{aligned}
+\mathcal{L}_{\text{Stage2}}(\mathbf{P}) &= -\mathbb{E}_{(s,\mathcal{C}),\, \lbrace y_i\rbrace_{i=1}^G} \Bigg[ \frac{1}{G} \sum_{i=1}^{G} \frac{1}{\lvert y_i \rvert} \sum_{t=1}^{\lvert y_i \rvert} \min\Big( r_{i,t} \hat{A}_i,\, \text{clip}(r_{i,t}, 1-\epsilon, 1+\epsilon)\hat{A}_i \Big) \\
+&\qquad\qquad - \beta_{\text{kl}}\, D_{\text{KL}}\big(p_{\theta_0,\mathbf{P}} \, \Vert \, \pi_{\text{ref}}\big) \Bigg]
+\end{aligned} \qquad \text{(10)}
 ```
 
 其中组内优势 $`\hat{A}_i = (R_i - \bar{R})/(\sigma_R + \delta)`$，重要性比率 $`r_{i,t} = p_{\theta_0,\mathbf{P}}(y_{i,t} \mid s,\mathcal{C}, x, y_{i,\lt t}) / p_{\theta_0,\mathbf{P}_{\text{old}}}(y_{i,t} \mid s,\mathcal{C}, x, y_{i,\lt t})`$。
 
-```text
-Algorithm 2: 无教师两阶段对齐参考 CRSP 构造（Two-Stage TF-CRSP）
-输入: 冻结基座 f_{θ0}, 训练集 X, 验证器 R(x, y), 槽位分布 q_slot,
-      组采样数 G, 裁剪阈值 ε, 权重 β_base, β_kl, λ_inv, 范数上限 ρ_max
-输出: 任意槽位软提示 P* ∈ R^{L × d}
-
-1:  用 f_{θ0} 对 X 多路采样，筛选满足 R(x, y)=1 的通过轨迹集 D_win
-2:  最小化式 (9) 并每步裁剪范数 ρ_max，得到热启动参数 P_S1
-3:  令 P ← P_S1，固定参考策略 π_ref ← p_{θ0, P_S1}
-4:  for step = 1, ..., T_rl do
-5:      采样提示 x、槽位 (s, C) ~ q_slot 与共存占位向量，在相同输入下为策略与 π_ref 采样 G 条轨迹 {y_i}
-6:      计算验证奖励 R_i 与组内优势 Â_i，按式 (10) 更新 P 并裁剪 ρ_max
-7:  end for
-8:  return P*
-```
+> **算法 2：无教师两阶段对齐参考构造（`Two-Stage TF-CRSP`）**
+> **输入**：冻结基座 $`f_{\theta_0}`$，训练集 $`\mathcal{X}`$，验证器 $`R(x, y)`$，槽位分布 $`q_{\text{slot}}`$，组采样数 $`G`$，裁剪阈值 $`\epsilon`$，权重 $`\beta_{\text{base}}, \beta_{\text{kl}}, \lambda_{\text{inv}}`$，范数上限 $`\rho_{\max}`$
+> **输出**：任意槽位软提示 $`\mathbf{P}^\star \in \mathbb{R}^{L \times d}`$
+> 1. 用 $`f_{\theta_0}`$ 对 $`\mathcal{X}`$ 多路采样，筛选满足 $`R(x, y)=1`$ 的通过轨迹集 $`\mathcal{D}_{\text{win}}`$；
+> 2. 最小化式 (9) 并每步裁剪范数 $`\rho_{\max}`$，得到热启动参数 $`\mathbf{P}_{\text{S1}}`$；
+> 3. 令 $`\mathbf{P} \leftarrow \mathbf{P}_{\text{S1}}`$，固定参考策略 $`\pi_{\text{ref}} \leftarrow p_{\theta_0, \mathbf{P}_{\text{S1}}}`$；
+> 4. 对 $`\text{step} = 1, \dots, T_{\text{rl}}`$ 执行迭代：
+>    - 采样提示 $`x`$、槽位 $`(s, \mathcal{C}) \sim q_{\text{slot}}`$ 与共存占位向量，在完全一致输入下为策略与 $`\pi_{\text{ref}}`$ 采样 $`G`$ 条轨迹 $`\lbrace y_i\rbrace_{i=1}^G`$；
+>    - 计算验证奖励 $`R_i`$ 与组内优势 $`\hat{A}_i`$，按式 (10) 更新 $`\mathbf{P}`$ 并裁剪范数 $`\rho_{\max}`$；
+> 5. 返回收敛后的 $`\mathbf{P}^\star`$。
 
 #### 非侵入虚拟词元导出与解码输出屏蔽
 
@@ -173,38 +172,28 @@ Algorithm 2: 无教师两阶段对齐参考 CRSP 构造（Two-Stage TF-CRSP）
 
 ### 2.4 场景三（未见字面事实）：查询前微检索 `Micro-RAG` 与零输入回退 `QD-kNN`
 
-版本号、精确阈值、时间截点与错误码等未见字面常量属于高熵任意字符串，第 6.1 节的受控对比表明无论是第 0 层连续压缩器还是逐层键值缓存均难以无损记忆。为此，本文围绕“完全不改动模型架构与位置编码”的原则，设计了以**查询前微检索（`Micro-RAG`）**为主、**解耦近邻记忆（`QD-kNN`）**为零输入词元回退的双层事实记忆方案。
+版本号、精确阈值、时间截点与错误码等未见字面常量属于高熵任意字符串，第 6.1 节的受控对比表明无论是第 0 层连续压缩器还是逐层键值缓存均难以无损记忆。为此，本文围绕“完全不改动模型架构与位置编码”的原则，设计了以**查询前微检索**（`Micro-RAG`）为主、**解耦近邻记忆**（`QD-kNN`）为零输入词元回退的双层事实记忆方案。
 
 #### 主方案：查询前微检索（`Micro-RAG`，算法 3）
 
 与向提示中拼入整篇文档或整张常量汇总卡片不同，`Micro-RAG` 将每份私有文档的字面常量预先切分为彼此独立的单句原子事实（每句约 20 词元，不含多条件规则正文）。为避免引入外部嵌入模型，方案直接复用冻结主干自身末层均值隐状态构建词法与语义混合索引，先执行领域路由与域外拒答，再仅将最相关的单条（Top-1，或按需 Top-2）原子事实紧邻当前查询注入 `pre_query` 槽位。该过程无需梯度训练，不改动前置共享缓存，且版本更新仅需原地替换对应条目，不存在旧版残留。
 
-```text
-Algorithm 3: 免外部嵌入模型的查询前微检索（Micro-RAG）
-输入: 冻结主干 f_{θ0}, 领域描述集 {d_m}, 各域原子事实句集 {(k_{m,j}, v_{m,j})},
-      当前用户查询 x, 前置语境 C, 域外阈值 τ_ood, 检索条数 K_ret (默认 1)
-输出: 注入原子事实后的提示序列
-
-// 离线索引（0 梯度）
-1:  定义主干编码函数 e(s) = Normalize(MeanPool(f_{θ0}^{last}(s)))
-2:  对每个领域描述 d_m 与每条原子事实键 k_{m,j} 预计算单位向量 e(d_m) 与 e(k_{m,j})
-
-// 在线检索与查询前挂载
-3:  计算查询向量 e(x) 及词元集合 T(x)
-4:  对每个领域 m 计算混合得分 S_dom(m) = w_sem · cos(e(x), e(d_m)) + w_lex · Overlap(T(x), T(d_m))
-5:  取 m* = argmax_m S_dom(m)；若 S_dom(m*) < τ_ood，则判定为域外并返回原序列 [C; x]
-6:  在领域 m* 内计算每条事实得分 S_fact(j) = α_f · cos(e(x), e(k_{m*,j})) + (1 - α_f) · Overlap(T(x), T(k_{m*,j}))
-7:  选取 Top-K_ret 原子事实拼装短片段 F_x，保持前置语境 C 不变并输出 [C; F_x; x]
-```
+> **算法 3：免外部嵌入模型的查询前微检索（`Micro-RAG`）**
+> **输入**：冻结主干 $`f_{\theta_0}`$，领域描述集 $`\lbrace d_m\rbrace`$，各域原子事实句集 $`\lbrace (k_{m,j}, v_{m,j})\rbrace`$，当前用户查询 $`x`$，前置语境 $`\mathcal{C}`$，域外阈值 $`\tau_{\text{ood}}`$，检索条数 $`K_{\text{ret}}`$（默认 1）
+> **输出**：注入原子事实后的提示序列
+> 1. **离线索引（0 梯度）**：定义主干编码函数 $`e(s) = \text{Norm}\big(\text{MeanPool}(f_{\theta_0}^{\text{last}}(s))\big)`$，对每个领域描述 $`d_m`$ 与每条原子事实键 $`k_{m,j}`$ 预计算单位向量 $`e(d_m)`$ 与 $`e(k_{m,j})`$；
+> 2. **在线编码**：计算当前查询向量 $`e(x)`$ 及词元集合 $`\mathcal{T}(x)`$；
+> 3. **领域路由与域外拒答**：对各领域 $`m`$ 计算混合得分 $`S_{\text{dom}}(m) = w_{\text{sem}} \cos\big(e(x), e(d_m)\big) + w_{\text{lex}} \text{Overlap}\big(\mathcal{T}(x), \mathcal{T}(d_m)\big)`$，取 $`m^\star = \arg\max_m S_{\text{dom}}(m)`$；若 $`S_{\text{dom}}(m^\star) \lt \tau_{\text{ood}}`$，则判定为域外并返回原序列 $`[\mathcal{C}; x]`$；
+> 4. **域内原子检索与查询前挂载**：在领域 $`m^\star`$ 内计算每条事实得分 $`S_{\text{fact}}(j) = \alpha_f \cos\big(e(x), e(k_{m^\star,j})\big) + (1 - \alpha_f) \text{Overlap}\big(\mathcal{T}(x), \mathcal{T}(k_{m^\star,j})\big)`$，选取前 $`K_{\text{ret}}`$ 条原子事实拼装短片段 $`\mathcal{F}_x`$，保持前置语境 $`\mathcal{C}`$ 不变并输出 $`[\mathcal{C}; \mathcal{F}_x; x]`$。
 
 #### 零输入词元回退：解耦近邻记忆（`QD-kNN`）
 
 在严禁增加任何提示词元或虚拟词元的受限部署中，可切换至输出侧非参数记忆 `QD-kNN`（借鉴近邻语言模型思路 [[73]](#ref-73)）。离线阶段无需梯度训练，仅用裸查询自学习问答轨迹经一次前向传播记录预测每个答案词元前的末层隐状态、目标词元 ID 与生成步号 $`(\mathbf{h}_i, v_i, t_i)`$，并减去独立通用空提示集上的末层均值向量 $`\boldsymbol{\mu}_{\text{null}}`$ 以消除预训练表示空间的各向异性 [[76]](#ref-76)。
 
-普通输出侧近邻检索在复杂部署中存在两项结构性缺陷：一是长上下文历史印记会导致末层隐状态漂移从而检索失效，二是多域无路由库在解码续写步（$`t \ge 1`$）易对通用词元误触发从而破坏域外拒答。`QD-kNN` 通过两项机制协同修复：（1）**裸查询影子流解耦**——检索键仅由输入为裸查询与已生成词元 $`[x; y_{\lt t}]`$ 的轻量影子前向状态 $`\mathbf{h}_{\text{bare},t}`$ 提供，完全脱离主模型前置长历史干扰；（2）**第 0 步事件门控**——仅在生成首步将去中心化状态与库中第 0 步键集匹配，若最大相似度 $`s_0`$ 低于在空提示集上独立校准的阈值 $`\tau_0`$，则整轮回复关闭记忆融合；门控激活后，每步将记忆近邻分布 $`p_{\text{mem}}`$ 与主模型完整长上下文分布 $`p_{\text{main}}`$ 融合：
+普通输出侧近邻检索在复杂部署中存在两项结构性缺陷：一是长上下文历史印记会导致末层隐状态漂移从而检索失效，二是多域无路由库在解码续写步（$`t \ge 1`$）易对通用词元误触发从而破坏域外拒答。`QD-kNN` 通过两项机制协同修复：（1）**裸查询影子流解耦**——检索键仅由输入为裸查询与已生成词元 $`[x; y_{\lt t}]`$ 的轻量影子前向状态 $`\mathbf{h}_{\text{bare},t}`$ 提供，完全脱离主模型前置长历史干扰；（2）**第 0 步事件门控**——仅在生成首步将去中心化状态与库中第 0 步键集匹配，若最大相似度 $`s_0`$ 低于在空提示集上独立校准的阈值 $`\tau_0`$，则整轮回复关闭记忆融合；门控激活后，每步将记忆近邻分布 $`p_{\text{mem}}`$ 与主模型完整长上下文分布 $`p_{\text{main}}`$ 融合（记 $`\hat{\mathbf{h}}_t = \text{Norm}(\mathbf{h}_{\text{bare},t} - \boldsymbol{\mu}_{\text{null}})`$）：
 
 ```math
-p_{\text{out}}(y_t) = \begin{cases} (1 - \alpha)\, p_{\text{main}}(y_t \mid \mathcal{C}, x, y_{\lt t}) + \alpha\, p_{\text{mem}}\big(y_t \mid \text{Norm}(\mathbf{h}_{\text{bare},t} - \boldsymbol{\mu}_{\text{null}})\big), & \text{若 } s_0 \ge \tau_0 \text{ 且 } s_t \ge \tau_t \\ p_{\text{main}}(y_t \mid \mathcal{C}, x, y_{\lt t}), & \text{否则} \end{cases} \qquad \text{(14)}
+p_{\text{out}}(y_t) = \begin{cases} (1 - \alpha)\, p_{\text{main}}(y_t \mid \mathcal{C}, x, y_{\lt t}) + \alpha\, p_{\text{mem}}(y_t \mid \hat{\mathbf{h}}_t), & \text{若 } s_0 \ge \tau_0 \text{ 且 } s_t \ge \tau_t \\ p_{\text{main}}(y_t \mid \mathcal{C}, x, y_{\lt t}), & \text{否则} \end{cases} \qquad \text{(14)}
 ```
 
 第 6.1 节将 `Micro-RAG`（算法 3）与 `QD-kNN` 同整张常量卡片、符号缩写卡片、第 0 层分簇事实软提示（`Fact-CRSP`）、记忆词元压缩器（`MemTok`）及普通 `kNN` 进行了系统消融对比。
@@ -346,7 +335,7 @@ K(A) = \frac{D_{\text{KL}}(T \Vert B) - D_{\text{KL}}(T \Vert A)}{D_{\text{KL}}(
 | 仅起点输入软提示（$`L=128`$） | 459k / 222 s | +52.72 | +45.59 | +42.14 | +33.56 | +33.06 | +23.47 | +35.56 / 0.0464 | — |
 | 前缀鲁棒 `CSPD`（$`L=128`$，起点） | 459k / 241 s | +44.59 | +53.04 | +56.39 | +54.19 | +31.01 | +26.84 | +44.29 / 0.0271 | +44.6 → +17.7 → +14.4 → **-9.8** |
 | 逐层 `KV-PD`（$`L_{\text{kv}}=16`$，起点） | 459k / **142 s** | **+62.98** | **+59.91** | +52.68 | +42.72 | +52.68 | +42.93 | +50.18 / 0.0333 | **+63.0 → +47.2 → +43.2 → +25.4** |
-| **直通 `CRSP`（$`L=128`$，同权重起点 / 查询前）** | 459k / 467 s | +45.87 | +58.00 | **+64.36** | **+67.19** | **+54.59** | +51.70 | **+59.17** / 0.0189 | 起点：+45.9→+20.2→+12.2→**-12.3** ‖ 查询前：+44.9→**+58.7**→**+56.1**→**+9.2** |
+| **直通 `CRSP`（$`L=128`$，同权重起点 / 查询前）** | 459k / 467 s | +45.87 | +58.00 | **+64.36** | **+67.19** | **+54.59** | +51.70 | **+59.17** / 0.0189 | 起点：+45.9 → +20.2 → +12.2 → **-12.3** ‖ 查询前：+44.9 → **+58.7** → **+56.1** → **+9.2** |
 | **算法 1 键值逆向 `CRSP`（$`L=64`$，查询前）** | **229k** / 430 s | +44.21 | +54.91 | +61.39 | +62.64 | +52.98 | **+51.73** | +56.73 / **0.0125** | +43.7 → **+58.1** → **+55.1** → **+29.5** |
 
 **表 5：7.62B 非共享词嵌入架构（`Eurus-2-7B-SFT → Eurus-2-7B-PRIME`）的六槽位与长上下文泛化验证。**
@@ -395,7 +384,7 @@ K(A) = \frac{D_{\text{KL}}(T \Vert B) - D_{\text{KL}}(T \Vert A)}{D_{\text{KL}}(
 
 #### 六槽位鲁棒性、算法 1 逆向方式对比与算法 2 稳定性消融
 
-表 8 与图 8 对比了六类语义槽位上不同构造与逆向策略的表现。首先，即便全量 200 步训练的参考 `CSPD` 在查询后与长偏移槽位仍严重失效（图 11(a)），证实该退化源自因果顺序与语境失配而非训练不足；经多槽随机化与 $`\mathcal{L}_{\text{inv}}`$ 约束的 `CRSP` 则在全部六类槽位维持正向增益并大幅降低漂移。其次，从 `KV-PD` 逆向构造 `CRSP` 时，直接做逐层键值最小二乘几何拟合（式 (8)）因第 0 层可达流形受限而彻底失效，额外加入中间层隐状态对齐（$`\lambda_{\text{feat}} \gt 0`$）亦会在全部槽位一致降点；唯有**仅对齐最终输出分布的算法 1（$`\lambda_{\text{feat}}=0`$）**在无需原教师的条件下接近直通 `CRSP` 并取得全表最低跨位置漂移。
+表 8 与图 8 对比了六类语义槽位上不同构造与逆向策略的表现。首先，即便全量 200 步训练的参考 `CSPD` 在查询后与长偏移槽位仍严重失效（图 11(a)），证实该退化源自因果顺序与语境失配而非训练不足；经多槽随机化与 $`\mathcal{L}_{\text{inv}}`$ 约束的 `CRSP` 则在全部六类槽位维持正向增益并大幅降低漂移。其次，从 `KV-PD` 逆向构造 `CRSP` 时，直接做逐层键值最小二乘几何拟合（式 (8)）因第 0 层可达流形受限而彻底失效，额外加入中间层隐状态对齐（$`\lambda_{\text{feat}} \gt 0`$）亦会在全部槽位一致降点；唯有**仅对齐最终输出分布的算法 1**（$`\lambda_{\text{feat}}=0`$）在无需原教师的条件下接近直通 `CRSP` 并取得全表最低跨位置漂移。
 
 | 方法配置（六槽位同语境对齐增益 $`G_{\text{ctx}}`$） | 起点 (%) | 系统后 (%) | 查询前 (%) | 检索后 (%) | 查询后 (%) | 长偏移 (%) | 非起点均值 (%) | 漂移 $`D_{\text{drift}}`$ ↓ | 末层余弦（查询前/检索后/查询后） |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
