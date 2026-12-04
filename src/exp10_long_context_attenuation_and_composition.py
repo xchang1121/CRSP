@@ -50,16 +50,27 @@ import os
 import random
 import sys
 import time
+from contextlib import ExitStack
 from typing import Any, Dict, List, Optional, Tuple
 
 import torch
 import torch.nn.functional as F
-from datasets import load_dataset
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
-sys.path.insert(0, "/content/cspd")
-sys.path.insert(0, "/content/IFBench")
 
+from device_backend import (
+    empty_cache,
+    load_model_on_device,
+    resolve_device,
+    total_device_memory,
+)
+from experiment_config import (
+    STUDENT_ID,
+    TEACHER_IF_ID as IF_TEACHER_ID,
+    TEACHER_MATH_ID as MATH_TEACHER_ID,
+    experiment_output_dir,
+    load_ifbench_evaluator,
+)
 from cspd_core import (
     ChatTemplateTokens,
     get_qwen_template_tokens,
@@ -108,14 +119,9 @@ from exp9b_postrl_crsp_and_composition import (
     train_kv_distilled_l16_custom,
     train_postrl_cscr_sp,
 )
-import evaluation_lib as ifbench_eval
 
-STUDENT_ID = "Jackwang111/M2RL-SFT"
-IF_TEACHER_ID = "Jackwang111/M2RL-RL_IF"
-MATH_TEACHER_ID = "Jackwang111/M2RL-RL_Math"
 
-OUT_DIR = "/content/cspd/exp10_results"
-os.makedirs(OUT_DIR, exist_ok=True)
+OUT_DIR = experiment_output_dir("exp10_results")
 RESULT_PATH = os.path.join(OUT_DIR, "exp10_results.json")
 
 LENGTHS_SWEEP = [0, 512, 1024, 2048, 4096, 8192]
@@ -178,6 +184,8 @@ def save_results(results: Dict[str, Any]):
 
 def load_nonrepeating_prose_stream(tokenizer, min_tokens: int = 12000) -> List[int]:
     """Load clean, non-repeating English encyclopedia passages from Salesforce/wikitext validation."""
+    from datasets import load_dataset
+
     paragraphs: List[str] = []
     try:
         ds = load_dataset("Salesforce/wikitext", "wikitext-2-raw-v1", split="validation")
@@ -598,15 +606,19 @@ def measure_response_attention_mass(
     resp_window: int = 96,
 ) -> Dict[str, Any]:
     """
-    Intercept F.scaled_dot_product_attention on 9 representative layers (0,5,11,17,23,29,32,34,35)
-    to compute EXACT post-QK-norm, post-RoPE, post-GQA attention mass paid by generated response
-    tokens to: (1) module tokens (SP or KV-PD), (2) preceding context tokens, (3) user query,
-    and (4) self-response tokens. Peak extra VRAM < 80 MB even at L_ctx = 8192!
+    Measure attention from response rows to the module, context, query, and response.
+    Read eager attention probabilities per layer or reconstruct the response rows
+    from the inputs to SDPA without retaining full attention matrices.
     """
     device = next(student.parameters()).device
     dtype = next(student.parameters()).dtype
     s_emb = student.get_input_embeddings()
     student.eval()
+    implementation = student.config._attn_implementation
+    if implementation not in {"eager", "sdpa"}:
+        raise ValueError(f"Attention mass requires eager or sdpa attention, got {implementation!r}")
+    if not val_items:
+        raise ValueError("Attention mass requires at least one held-out item")
 
     layer_stats = {li: {"mod": [], "ctx": [], "query": [], "resp": []} for li in ATTN_LAYERS}
     orig_sdpa = F.scaled_dot_product_attention
@@ -650,11 +662,38 @@ def measure_response_attention_mass(
             q_offset = 0
 
         r0, r1 = r_span_q
-        call_counter = {"idx": 0}
+        if r0 >= r1 or mod_span is None:
+            raise ValueError("Attention mass requires nonempty response and module spans")
+        layer_index = 0
+
+        def record_attention(layer, probs):
+            m_s, m_e = mod_span
+            q_s, q_e = q_span
+            rk_s, rk_e = r_span_k
+            mod_m = probs[..., m_s:m_e].sum(dim=-1).mean().item()
+            q_m = probs[..., q_s:q_e].sum(dim=-1).mean().item()
+            r_m = probs[..., rk_s:rk_e].sum(dim=-1).mean().item()
+            if mode == "kv":
+                c_m = probs[..., ctx_span[0]:ctx_span[1]].sum(dim=-1).mean().item()
+            else:
+                pre_q_all = probs[..., :q_s].sum(dim=-1).mean().item()
+                c_m = pre_q_all - (mod_m if m_e <= q_s else 0.0)
+            if not all(math.isfinite(mass) for mass in (mod_m, q_m, r_m, c_m)):
+                raise RuntimeError(f"Non-finite attention mass at layer {layer}")
+            layer_stats[layer]["mod"].append(mod_m)
+            layer_stats[layer]["ctx"].append(max(0.0, c_m))
+            layer_stats[layer]["query"].append(q_m)
+            layer_stats[layer]["resp"].append(r_m)
+
+        def capture_eager(module, _args, output):
+            if not isinstance(output, tuple) or len(output) < 2 or output[1] is None:
+                raise RuntimeError(f"Eager attention returned no probabilities at layer {module.layer_idx}")
+            record_attention(module.layer_idx, output[1][..., r0:r1, :].float())
 
         def hooked_sdpa(query, key, value, attn_mask=None, dropout_p=0.0, is_causal=False, scale=None, enable_gqa=False):
-            li = call_counter["idx"]
-            call_counter["idx"] += 1
+            nonlocal layer_index
+            li = layer_index
+            layer_index += 1
             if li in layer_stats:
                 q_sub = query[:, :, r0:r1, :].float()  # [1, H_q, R, D_h]
                 k_all = key.float()                     # [1, H_kv or H_q, K, D_h]
@@ -672,35 +711,21 @@ def measure_response_attention_mass(
                     q_pos = torch.arange(q_offset + r0, q_offset + r1, device=scores.device).unsqueeze(1)
                     k_pos = torch.arange(0, K_len, device=scores.device).unsqueeze(0)
                     scores = scores.masked_fill(k_pos > q_pos, float("-inf"))
-                probs = F.softmax(scores, dim=-1)  # [1, H_q, R, K]
-
-                m_s, m_e = mod_span
-                q_s, q_e = q_span
-                rk_s, rk_e = r_span_k
-                mod_m = probs[:, :, :, m_s:m_e].sum(dim=-1).mean().item()
-                q_m = probs[:, :, :, q_s:q_e].sum(dim=-1).mean().item()
-                r_m = probs[:, :, :, rk_s:rk_e].sum(dim=-1).mean().item()
-                # Exact context mass = everything in [0..q_s) EXCEPT module tokens
-                if mode == "kv":
-                    c_m = probs[:, :, :, ctx_span[0]:ctx_span[1]].sum(dim=-1).mean().item()
-                else:
-                    pre_q_all = probs[:, :, :, 0:q_s].sum(dim=-1).mean().item()
-                    mod_in_pre_q = mod_m if m_e <= q_s else 0.0
-                    c_m = max(0.0, pre_q_all - mod_in_pre_q)
-
-                layer_stats[li]["mod"].append(mod_m)
-                layer_stats[li]["ctx"].append(c_m)
-                layer_stats[li]["query"].append(q_m)
-                layer_stats[li]["resp"].append(r_m)
-                del q_sub, k_all, scores, probs
+                record_attention(li, F.softmax(scores, dim=-1))
 
             return orig_sdpa(
                 query, key, value, attn_mask=attn_mask, dropout_p=dropout_p,
                 is_causal=is_causal, scale=scale, enable_gqa=enable_gqa,
             )
 
-        F.scaled_dot_product_attention = hooked_sdpa
-        try:
+        with ExitStack() as hooks:
+            if implementation == "eager":
+                for li in ATTN_LAYERS:
+                    handle = student.model.layers[li].self_attn.register_forward_hook(capture_eager)
+                    hooks.callback(handle.remove)
+            else:
+                F.scaled_dot_product_attention = hooked_sdpa
+                hooks.callback(setattr, F, "scaled_dot_product_attention", orig_sdpa)
             if mode == "kv":
                 bi = torch.tensor([ids], dtype=torch.long, device=device)
                 bm = torch.ones_like(bi)
@@ -709,13 +734,13 @@ def measure_response_attention_mass(
             else:
                 _ = student(inputs_embeds=e, use_cache=False)
                 del e
-        finally:
-            F.scaled_dot_product_attention = orig_sdpa
 
     per_layer = {}
     for li in ATTN_LAYERS:
+        if len(layer_stats[li]["mod"]) != len(val_items):
+            raise RuntimeError(f"Expected one attention measurement per item at layer {li} using {implementation}")
         per_layer[str(li)] = {
-            k: round(100.0 * sum(v) / max(1, len(v)), 3) for k, v in layer_stats[li].items()
+            k: round(100.0 * sum(v) / len(v), 3) for k, v in layer_stats[li].items()
         }
     shallow = [0, 5, 11]
     mid = [17, 23]
@@ -802,12 +827,12 @@ def batch_generate_kv_longctx(
         for row in out_ids:
             all_outs.append(tokenizer.decode(row[ml:], skip_special_tokens=True))
         del inp, sm, out_ids
-        torch.cuda.empty_cache()
+        empty_cache(resolve_device())
     return all_outs
 
 
 def _vram_gb() -> float:
-    return torch.cuda.get_device_properties(0).total_memory / 1e9 if torch.cuda.is_available() else 40.0
+    return (total_device_memory(resolve_device()) or 40_000_000_000) / 1e9
 
 
 def eval_ifeval_longctx(
@@ -887,10 +912,10 @@ def eval_ifbench_longctx(
     for inp, r in zip(inps, outs):
         closed += int("</think>" in r)
         pre_query_res[inp.prompt] = strip_thinking(r)
-    s_ok = sum(int(ifbench_eval.test_instruction_following_strict(inp, pre_query_res).follow_all_instructions) for inp in inps)
+    s_ok = sum(int(load_ifbench_evaluator().test_instruction_following_strict(inp, pre_query_res).follow_all_instructions) for inp in inps)
     inst_l = []
     for inp in inps:
-        inst_l.extend(ifbench_eval.test_instruction_following_strict(inp, pre_query_res).follow_instruction_list)
+        inst_l.extend(load_ifbench_evaluator().test_instruction_following_strict(inp, pre_query_res).follow_instruction_list)
     n = len(inps)
     res = {
         "prompt_strict": round(100.0 * s_ok / n, 2),
@@ -980,6 +1005,7 @@ def eval_doc36_kv_longctx(
 # ---------------------------------------------------------------------------
 
 def main():
+    OUT_DIR.mkdir(parents=True, exist_ok=True)
     t_global = time.time()
     print("=" * 92, flush=True)
     print("Suite 8 (exp10): Long-Context Attenuation & Multi-Expert Composition (L_ctx: 0 -> 8192)", flush=True)
@@ -1050,9 +1076,7 @@ def main():
 
     # Load Frozen Student Backbone
     print(f"\n--- Loading Frozen Backbone: {STUDENT_ID} ---", flush=True)
-    student = AutoModelForCausalLM.from_pretrained(
-        STUDENT_ID, dtype=torch.bfloat16, device_map="cuda", attn_implementation="sdpa"
-    )
+    student = load_model_on_device(AutoModelForCausalLM, STUDENT_ID, resolve_device())
     for p in student.parameters():
         p.requires_grad_(False)
     student.eval()

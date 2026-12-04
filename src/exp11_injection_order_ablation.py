@@ -30,9 +30,19 @@ from typing import Any, Dict, List
 import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
-sys.path.insert(0, "/content/cspd")
-sys.path.insert(0, "/content/IFBench")
 
+from device_backend import (
+    device_name,
+    load_model_on_device,
+    resolve_device,
+    total_device_memory,
+)
+from experiment_config import (
+    STUDENT_ID,
+    TEACHER_IF_ID as IF_TEACHER_ID,
+    TEACHER_MATH_ID as MATH_TEACHER_ID,
+    experiment_output_dir,
+)
 from cspd_core import get_qwen_template_tokens
 from domain_docs_data import DOC_A_TEXT
 from exp7_context_robust_sp import (
@@ -71,12 +81,8 @@ from exp10c_fast_4096_e2e import (
     run_math_fast,
 )
 
-STUDENT_ID = "Jackwang111/M2RL-SFT"
-IF_TEACHER_ID = "Jackwang111/M2RL-RL_IF"
-MATH_TEACHER_ID = "Jackwang111/M2RL-RL_Math"
 
-OUT_DIR = "/content/cspd/exp11_results"
-os.makedirs(OUT_DIR, exist_ok=True)
+OUT_DIR = experiment_output_dir("exp11_results")
 RESULT_PATH = os.path.join(OUT_DIR, "exp11_results.json")
 
 
@@ -140,6 +146,7 @@ def eval_3slot_sp_on_val_cache(
 
 
 def main():
+    OUT_DIR.mkdir(parents=True, exist_ok=True)
     t0 = time.time()
     print("=" * 94, flush=True)
     print("Suite 9 (exp11): Comprehensive Injection-Order & Slot-Permutation Study (0 -> 8192)", flush=True)
@@ -161,8 +168,8 @@ def main():
 
     results: Dict[str, Any] = {
         "meta": {
-            "gpu": torch.cuda.get_device_name(0),
-            "vram_gb": round(torch.cuda.get_device_properties(0).total_memory / 1e9, 1),
+            "gpu": device_name(resolve_device()),
+            "vram_gb": round(total_device_memory(resolve_device()) / 1e9, 1),
             "lengths": LENGTHS_COMP,
             "actual_ctx_tokens": {str(k): v["actual_ctx_tokens"] for k, v in ctx_bundles.items()},
         },
@@ -192,9 +199,7 @@ def main():
         math_train_cache, math_val_cache = math_all[:-24], math_all[-24:]
 
     print(f"\n--- Loading Frozen Backbone: {STUDENT_ID} ---", flush=True)
-    student = AutoModelForCausalLM.from_pretrained(
-        STUDENT_ID, dtype=torch.bfloat16, device_map="cuda", attn_implementation="sdpa"
-    )
+    student = load_model_on_device(AutoModelForCausalLM, STUDENT_ID, resolve_device())
     for p in student.parameters():
         p.requires_grad_(False)
     student.eval()

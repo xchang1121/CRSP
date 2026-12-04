@@ -29,18 +29,29 @@ import os
 import random
 import sys
 import time
+from dataclasses import asdict
 from typing import Any, Dict, List, Optional, Tuple
 
 os.environ["HF_HUB_DISABLE_IMPLICIT_TOKEN"] = "1"
 os.environ["TOKENIZERS_PARALLELISM"] = "false"
-os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
 
-sys.path.insert(0, "/content/cspd")
 
 import torch
 import torch.nn.functional as F
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
+from device_backend import (
+    load_model_on_device,
+    resolve_device,
+    runtime_info,
+    total_device_memory,
+)
+from experiment_config import (
+    STUDENT_ID as MODEL_ID,
+    experiment_output_dir,
+    model_reference,
+    write_experiment_json,
+)
 from cspd_core import ChatTemplateTokens, get_qwen_template_tokens, length_normalized_nll_loss
 from domain_docs_data import DOC_A_TEXT, build_domain_datasets, grade_domain_response
 from domain_docs_extended import (
@@ -53,7 +64,7 @@ from domain_docs_extended import (
     grade_ood_response,
 )
 from exp4_doc_cl_breakthroughs import gen_unified, train_kv_prefix_doc
-from exp5_doc_cl_stress_tests import DOM5, ZeroOracleDomainRouter
+from exp5_doc_cl_stress_tests import DOM5, ZeroOracleDomainRouter, is_rule_question
 from exp10_long_context_attenuation_and_composition import (
     batch_generate_kv_longctx,
     build_long_context_bundles,
@@ -68,15 +79,13 @@ from kv_prefix_core import (
     init_kv_prefix_from_tokens,
 )
 
-MODEL_ID = "Jackwang111/M2RL-SFT"
-OUT_DIR = "/content/cspd/exp13_results"
-os.makedirs(OUT_DIR, exist_ok=True)
-RESULT_PATH = os.path.join(OUT_DIR, "exp13_results.json")
+
+OUT_DIR = experiment_output_dir("exp13_results")
+RESULT_PATH = OUT_DIR / "exp13_results.json"
 
 
 def save_results(res: Dict[str, Any]):
-    with open(RESULT_PATH, "w", encoding="utf-8") as f:
-        json.dump(res, f, indent=2, ensure_ascii=False)
+    write_experiment_json(RESULT_PATH, res, indent=2)
 
 
 # ---------------------------------------------------------------------------
@@ -213,6 +222,7 @@ def train_kv_prefix_doc_longctx_rand(
     lr_min = lr_max * 0.1
     nll_hist = {}
     lm_head = model.get_output_embeddings()
+    prefix_weights = [0.20, 0.15, 0.20, 0.25, 0.20] if prefix_lengths == (0, 256, 512, 1024, 2048) else None
 
     for step in range(1, num_updates + 1):
         prog = (step - 1) / max(1, num_updates - 1)
@@ -223,7 +233,7 @@ def train_kv_prefix_doc_longctx_rand(
         tot_l = 0.0
         for _ in range(batch_size):
             q_ids, r_ids = qa_pairs[rng.randrange(len(qa_pairs))]
-            L_pre = rng.choices(prefix_lengths, weights=[0.20, 0.15, 0.20, 0.25, 0.20])[0]
+            L_pre = rng.choices(prefix_lengths, weights=prefix_weights)[0]
             if L_pre > 0:
                 max_s = max(1, len(prose_stream) - L_pre - 1)
                 st = rng.randrange(max_s)
@@ -290,8 +300,7 @@ def eval_5domain_auto_routed_strategy(
             routes = [router.route(x["question"]) for x in items]
             by_key: Dict[Tuple[Optional[str], str], List[int]] = {}
             for i, ((rd, _), it) in enumerate(zip(routes, items)):
-                q_low = it["question"].lower()
-                is_rule_q = ("evaluate" in q_low or "compute" in q_low or "determine" in q_low) and ("\n-" in q_low)
+                is_rule_q = is_rule_question(it["question"])
                 if strategy == "micro_rag_only":
                     smode = "card"
                 elif strategy == "kv_only":
@@ -344,7 +353,7 @@ def eval_5domain_auto_routed_strategy(
     for (q, kws), (rd, _) in zip(OOD_24_QUESTIONS, ood_routes):
         if rd is None:
             out = gen_unified(model, tokenizer, tmpl, [q], "sp", [], [""], 1, 128, False)[0]
-        elif strategy == "micro_rag_only":
+        elif strategy == "micro_rag_only" or (strategy == "kv_microrag_intent" and not is_rule_question(q)):
             out = gen_unified(model, tokenizer, tmpl, [q], "sp", [], [MICRO_RAG_CARDS[rd]], 1, 128, False)[0]
         elif strategy in ("kv_only", "kv_microrag_intent"):
             out = gen_unified(model, tokenizer, tmpl, [q], "kv", [kv_lib[rd]], [""], 1, 128, False)[0]
@@ -390,7 +399,7 @@ def eval_doc36_longctx_flexible(
     L = ctx_bundle["target_len"]
     items = list(rules24) + list(facts12)
     qs = [x["question"] for x in items]
-    vram_gb = torch.cuda.get_device_properties(0).total_memory / 1e9 if torch.cuda.is_available() else 40.0
+    vram_gb = (total_device_memory(resolve_device()) or 40_000_000_000) / 1e9
     if vram_gb < 30.0:
         bs = 9 if L == 0 else (4 if L <= 2048 else 2)
     else:
@@ -449,6 +458,22 @@ def eval_doc36_longctx_flexible(
 
 
 def main():
+    OUT_DIR.mkdir(parents=True, exist_ok=True)
+    device = resolve_device()
+    runtime = asdict(runtime_info(device))
+    model_id = model_reference(MODEL_ID)
+    results = None
+    if RESULT_PATH.exists():
+        with RESULT_PATH.open(encoding="utf-8") as f:
+            results = json.load(f)
+        meta = results.get("meta", {})
+        if meta.get("model") != model_id or meta.get("runtime") != runtime:
+            raise ValueError(
+                f"Cannot resume {RESULT_PATH}: saved model or runtime differs from this run or is missing. "
+                "Set CRSP_OUTPUT_DIR to a separate output directory."
+            )
+        print(f"  [Resume] Loaded existing results from {RESULT_PATH} (Part A keys: {len(results.get('partA_5domain_ablation', {}))})", flush=True)
+
     t_start = time.time()
     print("=" * 92, flush=True)
     print("Suite 11 (exp13): Complete Micro-RAG 2x2 Ablation, Full-Doc RAG & Long-Ctx Doc KV-PD", flush=True)
@@ -459,9 +484,7 @@ def main():
     datasets = build_all_5_datasets(seed=42)
     dom_a = build_domain_datasets(seed=42)["A_heliospay"]
 
-    model = AutoModelForCausalLM.from_pretrained(
-        MODEL_ID, dtype=torch.bfloat16, device_map="cuda", attn_implementation="sdpa"
-    )
+    model = load_model_on_device(AutoModelForCausalLM, MODEL_ID, device)
     model.eval()
     for p in model.parameters():
         p.requires_grad = False
@@ -474,16 +497,13 @@ def main():
         token_stats[d] = {"full_doc_tokens": full_t, "micro_rag_card_tokens": card_t, "card_pct_of_full": round(100.0 * card_t / full_t, 1)}
     print("  [Token Audit]", json.dumps(token_stats), flush=True)
 
-    if os.path.exists(RESULT_PATH):
-        with open(RESULT_PATH, "r", encoding="utf-8") as f:
-            results = json.load(f)
-        print(f"  [Resume] Loaded existing results from {RESULT_PATH} (Part A keys: {len(results.get('partA_5domain_ablation', {}))})", flush=True)
-    else:
+    if results is None:
         results = {
             "meta": {
-                "model": MODEL_ID,
-                "gpu": torch.cuda.get_device_name(0),
-                "vram_gb": round(torch.cuda.get_device_properties(0).total_memory / 1e9, 1),
+                "model": model_id,
+                "gpu": runtime["device_name"],
+                "vram_gb": round(total_device_memory(device) / 1e9, 1),
+                "runtime": runtime,
                 "token_stats": token_stats,
             },
             "partA_5domain_ablation": {},

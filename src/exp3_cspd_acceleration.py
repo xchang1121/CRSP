@@ -20,23 +20,16 @@ import json
 import math
 import os
 import random
-import sys
 import time
+from dataclasses import asdict
 from typing import Any, Dict, List, Optional, Tuple
 
 os.environ["HF_HUB_DISABLE_IMPLICIT_TOKEN"] = "1"
 os.environ["TOKENIZERS_PARALLELISM"] = "false"
-os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
-
-sys.path.insert(0, "/content/cspd")
-sys.path.insert(0, "/content/IFBench")
-
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from datasets import load_dataset
 from transformers import AutoModelForCausalLM, AutoTokenizer
-import evaluation_lib as ifbench_eval
 
 from benchmarks import batch_generate_with_soft_prompts, strip_thinking
 from cspd_core import (
@@ -52,6 +45,20 @@ from cspd_core import (
     sample_random_prefix,
     should_add_prefix,
 )
+from device_backend import (
+    empty_cache, load_model_on_device, max_memory_allocated, reset_peak_memory_stats,
+    resolve_device, runtime_info, synchronize,
+)
+from experiment_config import (
+    STUDENT_ID,
+    TEACHER_IF_ID as IF_TEACHER_ID,
+    TEACHER_MATH_ID as MATH_TEACHER_ID,
+    experiment_output_dir,
+    load_ifbench_evaluator,
+    read_ifbench_prompts,
+    read_teacher_trace_cache,
+    write_teacher_trace_cache,
+)
 from kv_prefix_core import (
     LayerwiseMuonKV,
     batch_generate_with_kv_prefixes,
@@ -60,11 +67,7 @@ from kv_prefix_core import (
     init_kv_prefix_from_tokens,
 )
 
-STUDENT_ID = "Jackwang111/M2RL-SFT"
-IF_TEACHER_ID = "Jackwang111/M2RL-RL_IF"
-MATH_TEACHER_ID = "Jackwang111/M2RL-RL_Math"
-OUT_DIR = "/content/cspd/exp3_results"
-os.makedirs(OUT_DIR, exist_ok=True)
+OUT_DIR = experiment_output_dir("exp3_results")
 
 IF_TASK_INST = (
     "Follow every formatting, length, keyword, structural, and stylistic constraint in the user's "
@@ -80,10 +83,13 @@ MATH_TASK_INST = (
 # 1. Data & Precomputed Exact Teacher Distributions (with Student KL for Fork-Token!)
 # ---------------------------------------------------------------------------
 
-def collect_fast_rl_traces(tokenizer, tmpl: ChatTemplateTokens) -> Dict[str, Any]:
-    cache_p = os.path.join(OUT_DIR, "rl_traces_exp3.json")
-    if os.path.exists(cache_p):
-        return json.load(open(cache_p))
+def collect_fast_rl_traces(tokenizer, tmpl: ChatTemplateTokens, device: torch.device) -> Dict[str, Any]:
+    cache_p = OUT_DIR / "rl_traces_exp3.json"
+    cached = read_teacher_trace_cache(cache_p)
+    if cached is not None:
+        return cached
+
+    from datasets import load_dataset
 
     rng = random.Random(42)
     ds_if = load_dataset("google/IFEval", split="train")
@@ -100,7 +106,7 @@ def collect_fast_rl_traces(tokenizer, tmpl: ChatTemplateTokens) -> Dict[str, Any
     out: Dict[str, Any] = {}
 
     print(f"=== Collecting 110 IF teacher traces ({IF_TEACHER_ID}) ===", flush=True)
-    t_if = AutoModelForCausalLM.from_pretrained(IF_TEACHER_ID, dtype=torch.bfloat16, device_map="cuda", attn_implementation="sdpa")
+    t_if = load_model_on_device(AutoModelForCausalLM, IF_TEACHER_ID, device)
     t_if.eval()
     torch.manual_seed(42)
     if_rs = batch_generate_with_soft_prompts(
@@ -110,10 +116,12 @@ def collect_fast_rl_traces(tokenizer, tmpl: ChatTemplateTokens) -> Dict[str, Any
     if_all = [{"question": q, "response": r} for q, r in zip(if_qs, if_rs) if len(tokenizer.encode(r, add_special_tokens=False)) >= 40]
     out["if_val"] = if_all[:20]
     out["if_train"] = if_all[20:110]
-    del t_if; gc.collect(); torch.cuda.empty_cache()
+    del t_if
+    gc.collect()
+    empty_cache(device)
 
     print(f"=== Collecting 60 Math teacher traces ({MATH_TEACHER_ID}) ===", flush=True)
-    t_m = AutoModelForCausalLM.from_pretrained(MATH_TEACHER_ID, dtype=torch.bfloat16, device_map="cuda", attn_implementation="sdpa")
+    t_m = load_model_on_device(AutoModelForCausalLM, MATH_TEACHER_ID, device)
     t_m.eval()
     torch.manual_seed(43)
     m_rs = batch_generate_with_soft_prompts(
@@ -123,11 +131,12 @@ def collect_fast_rl_traces(tokenizer, tmpl: ChatTemplateTokens) -> Dict[str, Any
     m_all = [{"question": q, "response": r} for q, r in zip(m_qs, m_rs) if len(tokenizer.encode(r, add_special_tokens=False)) >= 60]
     out["math_val"] = m_all[:12]
     out["math_train"] = m_all[12:60]
-    del t_m; gc.collect(); torch.cuda.empty_cache()
+    del t_m
+    gc.collect()
+    empty_cache(device)
 
     print(f"Traces ready | IF: tr={len(out['if_train'])}, val={len(out['if_val'])} | Math: tr={len(out['math_train'])}, val={len(out['math_val'])}", flush=True)
-    with open(cache_p, "w") as f:
-        json.dump(out, f)
+    write_teacher_trace_cache(cache_p, out)
     return out
 
 
@@ -138,7 +147,8 @@ def precompute_teacher_and_fork_weights(
     max_tr_resp: int = 768, max_val_resp: int = 1024, topk: int = 64, tag: str = "",
 ):
     t0 = time.time()
-    t_model = AutoModelForCausalLM.from_pretrained(teacher_id, dtype=torch.bfloat16, device_map="cuda", attn_implementation="sdpa")
+    device = next(student.parameters()).device
+    t_model = load_model_on_device(AutoModelForCausalLM, teacher_id, device)
     t_model.eval()
     t_emb = t_model.get_input_embeddings()
     s_emb = student.get_input_embeddings()
@@ -169,7 +179,9 @@ def precompute_teacher_and_fork_weights(
         t_lp, _ = compute_response_logprobs(t_model, t_emb, tmpl, [], q_ids, r_ids)
         val_cache.append((q_ids, r_ids, t_lp.cpu()))
 
-    del t_model; gc.collect(); torch.cuda.empty_cache()
+    del t_emb, t_model
+    gc.collect()
+    empty_cache(device)
     print(f"  [{tag}] Precomputed {len(tr_cache)} train (with fork-KL) + {len(val_cache)} val in {time.time()-t0:.1f}s", flush=True)
     return tr_cache, val_cache, stream
 
@@ -179,7 +191,7 @@ def eval_val_kl_sp(student, s_emb, tmpl, val_cache, sps: List[torch.Tensor]) -> 
     kls = []
     for q_ids, r_ids, t_lp in val_cache:
         lp, _ = compute_response_logprobs(student, s_emb, tmpl, sps, q_ids, r_ids)
-        kls.append(mean_kl_divergence(t_lp.cuda(), lp))
+        kls.append(mean_kl_divergence(t_lp.to(lp.device), lp))
     return float(sum(kls) / max(1, len(kls)))
 
 
@@ -197,7 +209,7 @@ def eval_val_kl_kv(student, tmpl, val_cache, kv_list: List[torch.Tensor]) -> flo
         shift_labels = lbl[0, 1:]
         mask = shift_labels != -100
         lp = F.log_softmax(shift_logits[mask].float(), dim=-1)
-        kls.append(mean_kl_divergence(t_lp.cuda(), lp))
+        kls.append(mean_kl_divergence(t_lp.to(lp.device), lp))
     return float(sum(kls) / max(1, len(kls)))
 
 
@@ -223,9 +235,8 @@ def train_sp_accel(
     seed: int = 42,
     tag: str = "",
 ) -> Tuple[torch.Tensor, Dict[str, Any]]:
-    t0 = time.time()
-    torch.cuda.reset_peak_memory_stats()
     device = next(student.parameters()).device
+    reset_peak_memory_stats(device)
     dtype = next(student.parameters()).dtype
     s_emb = student.get_input_embeddings()
     pad_id = tokenizer.pad_token_id or tokenizer.eos_token_id
@@ -283,7 +294,8 @@ def train_sp_accel(
     warmup = 3
 
     for step in range(1, num_updates + 1):
-        ts = time.time()
+        synchronize(device)
+        ts = time.perf_counter()
         if step <= warmup:
             lr = lr_max * (0.3 + 0.7 * (step / warmup))
         else:
@@ -357,13 +369,14 @@ def train_sp_accel(
         student.gradient_checkpointing_disable()
         student.eval()
         student.config.use_cache = True
-        train_elapsed += time.time() - ts
+        synchronize(device)
+        train_elapsed += time.perf_counter() - ts
 
         if step in eval_steps:
             log_eval(step)
 
     final_sp = get_sp().detach().clone()
-    peak_gb = torch.cuda.max_memory_allocated() / 1e9
+    peak_gb = max_memory_allocated(device) / 1e9
     meta = {
         "tag": tag, "arch": "input_sp", "num_vectors": num_vectors, "params": int(n_params),
         "init_type": init_type, "loss_type": loss_type, "max_resp_trunc": max_resp_trunc,
@@ -394,8 +407,8 @@ def train_kv_accel(
     seed: int = 42,
     tag: str = "",
 ) -> Tuple[torch.Tensor, Dict[str, Any]]:
-    torch.cuda.reset_peak_memory_stats()
     device = next(student.parameters()).device
+    reset_peak_memory_stats(device)
     pad_id = tokenizer.pad_token_id or tokenizer.eos_token_id
 
     inst_ids = tokenizer.encode(task_inst_text, add_special_tokens=False)
@@ -436,7 +449,8 @@ def train_kv_accel(
     warmup = 3
 
     for step in range(1, num_updates + 1):
-        ts = time.time()
+        synchronize(device)
+        ts = time.perf_counter()
         if step <= warmup:
             lr = lr_max * (0.3 + 0.7 * (step / warmup))
         else:
@@ -503,11 +517,12 @@ def train_kv_accel(
                 if d_r > max_delta_rms:
                     kv.copy_(init_kv + delta * (max_delta_rms / d_r))
 
-        train_elapsed += time.time() - ts
+        synchronize(device)
+        train_elapsed += time.perf_counter() - ts
         if step in eval_steps:
             log_eval(step)
 
-    peak_gb = torch.cuda.max_memory_allocated() / 1e9
+    peak_gb = max_memory_allocated(device) / 1e9
     meta = {
         "tag": tag, "arch": "kv_prefix", "num_kv_tokens": num_kv_tokens, "params": int(kv.numel()),
         "max_resp_trunc": max_resp_trunc, "kv_prefix_robust": kv_prefix_robust,
@@ -524,6 +539,7 @@ def train_kv_accel(
 # ---------------------------------------------------------------------------
 
 def eval_ifbench_quick(model, tokenizer, tmpl, inps, mode: str, adapters: List[torch.Tensor], tag: str = "") -> Dict[str, Any]:
+    ifbench_eval = load_ifbench_evaluator()
     torch.manual_seed(42)
     t0 = time.time()
     prompts = [x.prompt for x in inps]
@@ -564,12 +580,15 @@ def eval_ifbench_quick(model, tokenizer, tmpl, inps, mode: str, adapters: List[t
 
 def main():
     t_start = time.time()
+    device = resolve_device()
+    all_inps = read_ifbench_prompts()
+    OUT_DIR.mkdir(parents=True, exist_ok=True)
     print("=== Suite 1 (exp3): CSPD Acceleration, Convergence & KV-CSPD Benchmark ===", flush=True)
     tokenizer = AutoTokenizer.from_pretrained(STUDENT_ID)
     tmpl = get_qwen_template_tokens(tokenizer)
-    traces = collect_fast_rl_traces(tokenizer, tmpl)
+    traces = collect_fast_rl_traces(tokenizer, tmpl, device)
 
-    student = AutoModelForCausalLM.from_pretrained(STUDENT_ID, dtype=torch.bfloat16, device_map="cuda", attn_implementation="sdpa")
+    student = load_model_on_device(AutoModelForCausalLM, STUDENT_ID, device)
     student.eval()
     for p in student.parameters():
         p.requires_grad = False
@@ -583,6 +602,9 @@ def main():
     print(f"Baselines | KL(T_IF||S)={kl_S_if:.5f} | KL(T_Math||S)={kl_S_math:.5f}", flush=True)
 
     results: Dict[str, Any] = {
+        "backbone": STUDENT_ID,
+        "teachers": {"if": IF_TEACHER_ID, "math": MATH_TEACHER_ID},
+        "runtime": asdict(runtime_info(device)),
         "baselines": {"kl_S_if": round(kl_S_if, 5), "kl_S_math": round(kl_S_math, 5)},
         "axis1_init": {},
         "axis2_loss_trunc": {},
@@ -593,7 +615,7 @@ def main():
     }
 
     def save():
-        with open(os.path.join(OUT_DIR, "results.json"), "w") as f:
+        with (OUT_DIR / "results.json").open("w", encoding="utf-8") as f:
             json.dump(results, f, indent=2)
 
     # === AXIS 1: Initialization Speedup (IF, L=256, 45 updates) ===
@@ -709,7 +731,6 @@ def main():
 
     # === Official IFBench End-to-End Verification (32 prompts, max_new_tokens=2560) ===
     print("\n=== End-to-End Official IFBench Verification (32 prompts) ===", flush=True)
-    all_inps = ifbench_eval.read_prompt_list("/content/IFBench/data/IFBench_test.jsonl")
     rng_ifb = random.Random(42)
     idxs = list(range(len(all_inps)))
     rng_ifb.shuffle(idxs)

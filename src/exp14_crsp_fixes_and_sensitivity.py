@@ -34,15 +34,25 @@ from typing import Any, Dict, List, Optional, Tuple
 
 os.environ["HF_HUB_DISABLE_IMPLICIT_TOKEN"] = "1"
 os.environ["TOKENIZERS_PARALLELISM"] = "false"
-os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
 
-sys.path.insert(0, "/content/cspd")
-sys.path.insert(0, "/content/IFBench")
 
 import torch
 import torch.nn.functional as F
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
+from device_backend import (
+    device_name,
+    load_model_on_device,
+    resolve_device,
+    total_device_memory,
+)
+from experiment_config import (
+    STUDENT_ID,
+    TEACHER_IF_ID as IF_TEACHER_ID,
+    TEACHER_MATH_ID as MATH_TEACHER_ID,
+    experiment_output_dir,
+    load_ifbench_evaluator,
+)
 from benchmarks import strip_thinking, verify_ifeval_response, verify_math_response
 from cspd_core import ChatTemplateTokens, compute_response_logits_fast, get_qwen_template_tokens, pad_and_stack_train_batch
 from exp7_context_robust_sp import (
@@ -87,13 +97,9 @@ from exp12_official_cspd_and_eos_upgrade import (
     eval_official_6slots,
     train_cscr_sp_fast_eos,
 )
-import evaluation_lib as ifbench_eval
 
-STUDENT_ID = "Jackwang111/M2RL-SFT"
-IF_TEACHER_ID = "Jackwang111/M2RL-RL_IF"
-MATH_TEACHER_ID = "Jackwang111/M2RL-RL_Math"
-OUT_DIR = "/content/cspd/exp14_results"
-os.makedirs(OUT_DIR, exist_ok=True)
+
+OUT_DIR = experiment_output_dir("exp14_results")
 RESULT_PATH = os.path.join(OUT_DIR, "exp14_results.json")
 
 
@@ -295,7 +301,7 @@ def train_stage2_tf2_aligned_ref(
 def eval_ifbench64_postrag(model, tokenizer, tmpl, eval_ctx, inps64, sp: torch.Tensor, tag: str = "") -> Dict[str, Any]:
     """Evaluate IFBench64 with +420 tok irrelevant RAG distractor block (Post-RAG adversarial slot)."""
     t0 = time.time()
-    vram_gb = torch.cuda.get_device_properties(0).total_memory / 1e9 if torch.cuda.is_available() else 40.0
+    vram_gb = (total_device_memory(resolve_device()) or 40_000_000_000) / 1e9
     outs = batch_generate_slots(
         model, tokenizer, tmpl, [x.prompt for x in inps64],
         sys_text_ids=eval_ctx["persona_ids"], rag_ids=eval_ctx["rag_ids"],
@@ -306,10 +312,10 @@ def eval_ifbench64_postrag(model, tokenizer, tmpl, eval_ctx, inps64, sp: torch.T
     for inp, r in zip(inps64, outs):
         closed += int("</think>" in r)
         res_map[inp.prompt] = strip_thinking(r)
-    s_ok = sum(int(ifbench_eval.test_instruction_following_strict(inp, res_map).follow_all_instructions) for inp in inps64)
+    s_ok = sum(int(load_ifbench_evaluator().test_instruction_following_strict(inp, res_map).follow_all_instructions) for inp in inps64)
     inst_l = []
     for inp in inps64:
-        inst_l.extend(ifbench_eval.test_instruction_following_strict(inp, res_map).follow_instruction_list)
+        inst_l.extend(load_ifbench_evaluator().test_instruction_following_strict(inp, res_map).follow_instruction_list)
     n = len(inps64)
     res = {
         "prompt_strict": round(100.0 * s_ok / n, 2),
@@ -354,13 +360,14 @@ def measure_offdomain_interference_kl(
 
 
 def main():
+    OUT_DIR.mkdir(parents=True, exist_ok=True)
     t_start = time.time()
     print("=" * 92, flush=True)
     print("Suite 12 (exp14): CRSP Aligned-Ref Fix, 3-Seed Alg1, Scaled-Steps EOS & Hyperparam Sweeps", flush=True)
     print("=" * 92, flush=True)
 
     # Cap generation batch sizes safely on 24GB GPUs (e.g., L4) without affecting A100/80GB speed
-    if torch.cuda.is_available() and (torch.cuda.get_device_properties(0).total_memory / 1e9) < 30.0:
+    if 0 < total_device_memory(resolve_device()) < 30_000_000_000:
         import exp9_multiseed_cr_grpo_and_composition as _e9
         _orig_bgs = _e9.batch_generate_slots
         def _capped_bgs(*args, **kwargs):
@@ -391,7 +398,7 @@ def main():
     }
 
     results: Dict[str, Any] = {
-        "meta": {"model": STUDENT_ID, "gpu": torch.cuda.get_device_name(0), "seeds": [42, 108, 202]},
+        "meta": {"model": STUDENT_ID, "gpu": device_name(resolve_device()), "seeds": [42, 108, 202]},
         "partA_alg2_aligned_ref_3seed": {"per_seed": {}, "summary": {}, "l128_postrag": {}},
         "partB_alg1_3seed_and_postrag": {"per_seed_ifeval96": {}, "summary_ifeval96": {}, "ifbench64_postrag": {}},
         "partC_eos_alg1_100steps": {"training": {}, "e2e": {}},
@@ -431,9 +438,7 @@ def main():
 
     # Load frozen student
     print(f"\n--- Loading Frozen Backbone: {STUDENT_ID} ---", flush=True)
-    student = AutoModelForCausalLM.from_pretrained(
-        STUDENT_ID, dtype=torch.bfloat16, device_map="cuda", attn_implementation="sdpa"
-    )
+    student = load_model_on_device(AutoModelForCausalLM, STUDENT_ID, resolve_device())
     student.eval()
     for p in student.parameters():
         p.requires_grad = False

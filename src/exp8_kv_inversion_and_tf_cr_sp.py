@@ -33,22 +33,20 @@ Evaluates:
     PostRAG (Post-RAG), and PostQuery (Post-Query Late Injection) for both Q1 & Q2 tracks!
 """
 
+import argparse
 import json
 import math
-import os
 import random
-import sys
 import time
+from dataclasses import asdict
 from typing import Any, Dict, List, Optional, Tuple
 
 import torch
 import torch.nn.functional as F
-from datasets import load_dataset
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
-sys.path.insert(0, "/content/cspd")
-sys.path.insert(0, "/content/IFBench")
-
+from device_backend import empty_cache, load_model_on_device, resolve_device, runtime_info
+from experiment_config import STUDENT_ID, TEACHER_IF_ID, experiment_output_dir, load_ifbench_evaluator
 from cspd_core import (
     ChatTemplateTokens,
     get_qwen_template_tokens,
@@ -89,12 +87,6 @@ from exp7_context_robust_sp import (
     sample_train_slot_view,
     train_kv_distilled_l16,
 )
-import evaluation_lib as ifbench_eval
-
-STUDENT_ID = "Jackwang111/M2RL-SFT"
-TEACHER_IF_ID = "Jackwang111/M2RL-RL_IF"
-OUT_DIR = "/content/cspd/exp8_results"
-os.makedirs(OUT_DIR, exist_ok=True)
 
 TAP_LAYERS = (12, 24, 36)
 
@@ -118,6 +110,7 @@ SELF_AUDIT_RUBRIC = (
 def eval_kv_ifbench32_start(
     student, tokenizer, tmpl: ChatTemplateTokens, inps32, kv_tensor: torch.Tensor, tag: str = ""
 ) -> Dict[str, Any]:
+    ifbench_eval = load_ifbench_evaluator()
     t0 = time.time()
     torch.manual_seed(42)
     prompts = [x.prompt for x in inps32]
@@ -954,8 +947,11 @@ def precompute_self_rubric_functional_cache(
 # Main Orchestrator
 # ---------------------------------------------------------------------------
 
-def main():
+def main(teacher_free_only: bool = False):
     t_start = time.time()
+    device = resolve_device()
+    default_dir = "exp8_teacher_free_results" if teacher_free_only else "exp8_results"
+    out_dir = experiment_output_dir(default_dir)
     print("=== Suite 6 (exp8): KV-Inversion to CR-SP (Q1) & Direct Teacher-Free CR-SP (Q2) ===", flush=True)
     tokenizer = AutoTokenizer.from_pretrained(STUDENT_ID)
     tmpl = get_qwen_template_tokens(tokenizer)
@@ -978,24 +974,25 @@ def main():
 
     results: Dict[str, Any] = {
         "backbone": STUDENT_ID,
+        "teacher": None if teacher_free_only else TEACHER_IF_ID,
+        "runtime": asdict(runtime_info(device)),
         "regimes": REGIMES_ALL,
         "q2_teacher_free_meta": {},
         "q1_kv_inversion_meta": {},
         "position_matrix": {},
         "ifbench32_evals": {},
     }
+    out_dir.mkdir(parents=True, exist_ok=True)
 
     def save():
-        with open(os.path.join(OUT_DIR, "results.json"), "w") as f:
+        with (out_dir / "results.json").open("w", encoding="utf-8") as f:
             json.dump(results, f, indent=2)
 
     # =========================================================================
     # PHASE 1 (Q2): 100% TEACHER-FREE CR-SP CONSTRUCTIONS (0 Post-RL Models!)
     # =========================================================================
     print("\n=== Phase 1 (Q2): 4 Teacher-Free Context-Robust Constructions (ZERO Post-RL Model Loaded!) ===", flush=True)
-    student = AutoModelForCausalLM.from_pretrained(
-        STUDENT_ID, dtype=torch.bfloat16, device_map="cuda", attn_implementation="sdpa"
-    )
+    student = load_model_on_device(AutoModelForCausalLM, STUDENT_ID, device)
     student.eval()
     for p in student.parameters():
         p.requires_grad = False
@@ -1003,7 +1000,7 @@ def main():
     # TF-1: Online On-Policy GRPO in 16-tok KV Space -> Functional Operator Inversion (Inv-3) -> CR-SP!
     kv_grpo_tf, meta_kv_grpo = train_online_kv_grpo(student, tokenizer, tmpl, if_train, num_steps=14, tag="KV_GRPO_TF_L16")
     results["q2_teacher_free_meta"]["KV_GRPO_TF_L16"] = meta_kv_grpo
-    torch.save(kv_grpo_tf.cpu(), os.path.join(OUT_DIR, "kv_grpo_tf_l16.pt"))
+    torch.save(kv_grpo_tf.cpu(), out_dir / "kv_grpo_tf_l16.pt")
     save()
 
     # Harvest self-generated verified wins from (Frozen Student + KV_GRPO_TF) & invert via Inv-3!
@@ -1033,7 +1030,7 @@ def main():
         num_vectors=256, num_updates=38, use_hidden_align=True, tag="TF1_CR_KVGRPO_Inv",
     )
     results["q2_teacher_free_meta"]["TF1_CR_KVGRPO_Inv"] = meta_tf1
-    torch.save(sp_tf1.cpu(), os.path.join(OUT_DIR, "sp_tf1_kvgrpo_inv.pt"))
+    torch.save(sp_tf1.cpu(), out_dir / "sp_tf1_kvgrpo_inv.pt")
     save()
 
     # TF-2: Direct Multi-Slot Online GRPO on Layer-0 Input-SP (L=64)
@@ -1041,7 +1038,7 @@ def main():
         student, tokenizer, tmpl, if_train, train_pools, num_vectors=64, num_steps=12, tag="TF2_CR_Direct_GRPO"
     )
     results["q2_teacher_free_meta"]["TF2_CR_Direct_GRPO"] = meta_tf2
-    torch.save(sp_tf2.cpu(), os.path.join(OUT_DIR, "sp_tf2_direct_grpo.pt"))
+    torch.save(sp_tf2.cpu(), out_dir / "sp_tf2_direct_grpo.pt")
     save()
 
     # TF-3: Context-Robust KL-Anchored Verified Self-Bootstrap
@@ -1049,7 +1046,7 @@ def main():
         student, tokenizer, tmpl, if_train, train_pools, num_vectors=256, num_updates=38, tag="TF3_CR_Anchored_SelfBoot"
     )
     results["q2_teacher_free_meta"]["TF3_CR_Anchored_SelfBoot"] = meta_tf3
-    torch.save(sp_tf3.cpu(), os.path.join(OUT_DIR, "sp_tf3_anchored_selfboot.pt"))
+    torch.save(sp_tf3.cpu(), out_dir / "sp_tf3_anchored_selfboot.pt")
     save()
 
     # TF-4: Zero-RL Rubric-Prompted Self-Teacher + Verified Filter -> Inv-3 CR-SP
@@ -1060,8 +1057,34 @@ def main():
         num_vectors=256, num_updates=38, use_hidden_align=True, tag="TF4_CR_SelfRubric",
     )
     results["q2_teacher_free_meta"]["TF4_CR_SelfRubric"] = meta_tf4
-    torch.save(sp_tf4.cpu(), os.path.join(OUT_DIR, "sp_tf4_self_rubric.pt"))
+    torch.save(sp_tf4.cpu(), out_dir / "sp_tf4_self_rubric.pt")
     save()
+
+    def evaluate_teacher_free():
+        # --- Q2 Track: All 4 Zero-Post-RL Teacher-Free CR Constructions ---
+        results["ifbench32_evals"]["Start_KV_GRPO_TF_L16"] = eval_kv_ifbench32_start(student, tokenizer, tmpl, ifbench32, kv_grpo_tf, tag="Start-KV: KV_GRPO_TF_L16 (0-Tch)")
+        results["ifbench32_evals"]["Start_TF1_CR_KVGRPO_Inv"] = eval_ifbench32_regime(student, tokenizer, tmpl, eval_ctx, ifbench32, "Start_Clean", [sp_tf1], tag="Start: TF1 KVGRPO->Inv3")
+        results["ifbench32_evals"]["PreQuery_TF1_CR_KVGRPO_Inv"] = eval_ifbench32_regime(student, tokenizer, tmpl, eval_ctx, ifbench32, "PreQuery_MultiTurn", [sp_tf1], tag="PreQuery-MultiTurn: TF1 KVGRPO->Inv3")
+        results["ifbench32_evals"]["PostQuery_TF1_CR_KVGRPO_Inv"] = eval_ifbench32_regime(student, tokenizer, tmpl, eval_ctx, ifbench32, "PostQuery_Suffix", [sp_tf1], tag="PostQuery: TF1 KVGRPO->Inv3")
+        save()
+
+        results["ifbench32_evals"]["PreQuery_TF2_CR_Direct_GRPO"] = eval_ifbench32_regime(student, tokenizer, tmpl, eval_ctx, ifbench32, "PreQuery_MultiTurn", [sp_tf2], tag="PreQuery-MultiTurn: TF2 Direct GRPO")
+        results["ifbench32_evals"]["PostQuery_TF2_CR_Direct_GRPO"] = eval_ifbench32_regime(student, tokenizer, tmpl, eval_ctx, ifbench32, "PostQuery_Suffix", [sp_tf2], tag="PostQuery: TF2 Direct GRPO")
+        results["ifbench32_evals"]["PreQuery_TF3_CR_Anchored_SelfBoot"] = eval_ifbench32_regime(student, tokenizer, tmpl, eval_ctx, ifbench32, "PreQuery_MultiTurn", [sp_tf3], tag="PreQuery-MultiTurn: TF3 AnchSelfBoot")
+        results["ifbench32_evals"]["PostQuery_TF3_CR_Anchored_SelfBoot"] = eval_ifbench32_regime(student, tokenizer, tmpl, eval_ctx, ifbench32, "PostQuery_Suffix", [sp_tf3], tag="PostQuery: TF3 AnchSelfBoot")
+        save()
+
+        results["ifbench32_evals"]["Start_TF4_CR_SelfRubric"] = eval_ifbench32_regime(student, tokenizer, tmpl, eval_ctx, ifbench32, "Start_Clean", [sp_tf4], tag="Start: TF4 SelfRubric->Inv3")
+        results["ifbench32_evals"]["PreQuery_TF4_CR_SelfRubric"] = eval_ifbench32_regime(student, tokenizer, tmpl, eval_ctx, ifbench32, "PreQuery_MultiTurn", [sp_tf4], tag="PreQuery-MultiTurn: TF4 SelfRubric")
+        results["ifbench32_evals"]["PostQuery_TF4_CR_SelfRubric"] = eval_ifbench32_regime(student, tokenizer, tmpl, eval_ctx, ifbench32, "PostQuery_Suffix", [sp_tf4], tag="PostQuery: TF4 SelfRubric")
+        save()
+
+    if teacher_free_only:
+        evaluate_teacher_free()
+        results["total_elapsed_sec"] = round(time.time() - t_start, 1)
+        save()
+        print(f"Teacher-free results saved to {out_dir}", flush=True)
+        return
 
     # =========================================================================
     # PHASE 2 (Q1): KV-CSPD DISTILLATION & 4 MATHEMATICAL KV INVERSION OPERATORS
@@ -1069,11 +1092,11 @@ def main():
     print("\n=== Phase 2 (Q1): Distill KV_L16 from M2RL-RL_IF, Throw Away Teacher, & Run 4 KV-Inversion Operators ===", flush=True)
     # Move student to CPU briefly while caching teacher logits once
     student.cpu()
-    torch.cuda.empty_cache()
+    empty_cache(device)
     teacher_train_cache, teacher_eval_cache = precompute_teacher_top64_cache(
         tokenizer, tmpl, [x["prompt"] for x in if_train], [x.prompt for x in ifbench_kl24]
     )
-    student.to("cuda")
+    student.to(device)
     student.eval()
 
     # Train strong KV_Distilled_L16 (45 steps, ~90s), then NEVER touch teacher_train_cache again!
@@ -1081,7 +1104,7 @@ def main():
         student, tokenizer, tmpl, teacher_train_cache, num_kv_tokens=16, num_updates=45, tag="KV_Distilled_L16"
     )
     results["q1_kv_inversion_meta"]["KV_Distilled_L16"] = meta_kv_dist
-    torch.save(kv_dist_l16.cpu(), os.path.join(OUT_DIR, "kv_distilled_l16.pt"))
+    torch.save(kv_dist_l16.cpu(), out_dir / "kv_distilled_l16.pt")
     save()
 
     # Inv-1a: 100% Data-Free Geometric KV Pre-Image (L=16)
@@ -1089,7 +1112,7 @@ def main():
         student, tokenizer, kv_dist_l16, train_pools=None, context_robust=False, num_steps=160, tag="Inv1a_GeoKV_DataFree"
     )
     results["q1_kv_inversion_meta"]["Inv1a_GeoKV_DataFree"] = meta_inv1a
-    torch.save(sp_inv1a.cpu(), os.path.join(OUT_DIR, "sp_inv1a_geokv.pt"))
+    torch.save(sp_inv1a.cpu(), out_dir / "sp_inv1a_geokv.pt")
     save()
 
     # Inv-1b: 100% Data-Free Context-Robust Geometric Pre-Image (L=16)
@@ -1097,7 +1120,7 @@ def main():
         student, tokenizer, kv_dist_l16, train_pools=train_pools, context_robust=True, num_steps=160, tag="Inv1b_CR_GeoKV_DF"
     )
     results["q1_kv_inversion_meta"]["Inv1b_CR_GeoKV_DataFree"] = meta_inv1b
-    torch.save(sp_inv1b.cpu(), os.path.join(OUT_DIR, "sp_inv1b_cr_geokv.pt"))
+    torch.save(sp_inv1b.cpu(), out_dir / "sp_inv1b_cr_geokv.pt")
     save()
 
     # Self-generate rollouts from (Frozen Student + KV_Distilled_L16) ONLY (ZERO RL teacher queried!)
@@ -1118,7 +1141,7 @@ def main():
         num_vectors=256, num_updates=38, use_hidden_align=False, tag="Inv2_LogitCR_L256",
     )
     results["q1_kv_inversion_meta"]["Inv2_LogitCR_L256"] = meta_inv2
-    torch.save(sp_inv2.cpu(), os.path.join(OUT_DIR, "sp_inv2_logit_cr.pt"))
+    torch.save(sp_inv2.cpu(), out_dir / "sp_inv2_logit_cr.pt")
     save()
 
     # Inv-3 (L=256): Full Multi-Layer Functional Operator Inversion (Logits + L12/24/36 Hidden + L_inv!)
@@ -1127,7 +1150,7 @@ def main():
         num_vectors=256, num_updates=38, use_hidden_align=True, tag="Inv3_FuncOp_L256",
     )
     results["q1_kv_inversion_meta"]["Inv3_FuncOp_L256"] = meta_inv3_256
-    torch.save(sp_inv3_256.cpu(), os.path.join(OUT_DIR, "sp_inv3_funcop_256.pt"))
+    torch.save(sp_inv3_256.cpu(), out_dir / "sp_inv3_funcop_256.pt")
     save()
 
     # Inv-3 (L=64): Compact 4x Shorter Functional Operator Inversion!
@@ -1136,7 +1159,7 @@ def main():
         num_vectors=64, num_updates=38, lr_max=0.008, use_hidden_align=True, tag="Inv3_FuncOp_L64",
     )
     results["q1_kv_inversion_meta"]["Inv3_FuncOp_L64"] = meta_inv3_64
-    torch.save(sp_inv3_64.cpu(), os.path.join(OUT_DIR, "sp_inv3_funcop_64.pt"))
+    torch.save(sp_inv3_64.cpu(), out_dir / "sp_inv3_funcop_64.pt")
     save()
 
     # =========================================================================
@@ -1178,23 +1201,7 @@ def main():
     results["ifbench32_evals"]["PostQuery_Inv3_FuncOp_L64"] = eval_ifbench32_regime(student, tokenizer, tmpl, eval_ctx, ifbench32, "PostQuery_Suffix", [sp_inv3_64], tag="PostQuery: Inv3 FuncOp L64")
     save()
 
-    # --- Q2 Track: All 4 Zero-Post-RL Teacher-Free CR Constructions ---
-    results["ifbench32_evals"]["Start_KV_GRPO_TF_L16"] = eval_kv_ifbench32_start(student, tokenizer, tmpl, ifbench32, kv_grpo_tf, tag="Start-KV: KV_GRPO_TF_L16 (0-Tch)")
-    results["ifbench32_evals"]["Start_TF1_CR_KVGRPO_Inv"] = eval_ifbench32_regime(student, tokenizer, tmpl, eval_ctx, ifbench32, "Start_Clean", [sp_tf1], tag="Start: TF1 KVGRPO->Inv3")
-    results["ifbench32_evals"]["PreQuery_TF1_CR_KVGRPO_Inv"] = eval_ifbench32_regime(student, tokenizer, tmpl, eval_ctx, ifbench32, "PreQuery_MultiTurn", [sp_tf1], tag="PreQuery-MultiTurn: TF1 KVGRPO->Inv3")
-    results["ifbench32_evals"]["PostQuery_TF1_CR_KVGRPO_Inv"] = eval_ifbench32_regime(student, tokenizer, tmpl, eval_ctx, ifbench32, "PostQuery_Suffix", [sp_tf1], tag="PostQuery: TF1 KVGRPO->Inv3")
-    save()
-
-    results["ifbench32_evals"]["PreQuery_TF2_CR_Direct_GRPO"] = eval_ifbench32_regime(student, tokenizer, tmpl, eval_ctx, ifbench32, "PreQuery_MultiTurn", [sp_tf2], tag="PreQuery-MultiTurn: TF2 Direct GRPO")
-    results["ifbench32_evals"]["PostQuery_TF2_CR_Direct_GRPO"] = eval_ifbench32_regime(student, tokenizer, tmpl, eval_ctx, ifbench32, "PostQuery_Suffix", [sp_tf2], tag="PostQuery: TF2 Direct GRPO")
-    results["ifbench32_evals"]["PreQuery_TF3_CR_Anchored_SelfBoot"] = eval_ifbench32_regime(student, tokenizer, tmpl, eval_ctx, ifbench32, "PreQuery_MultiTurn", [sp_tf3], tag="PreQuery-MultiTurn: TF3 AnchSelfBoot")
-    results["ifbench32_evals"]["PostQuery_TF3_CR_Anchored_SelfBoot"] = eval_ifbench32_regime(student, tokenizer, tmpl, eval_ctx, ifbench32, "PostQuery_Suffix", [sp_tf3], tag="PostQuery: TF3 AnchSelfBoot")
-    save()
-
-    results["ifbench32_evals"]["Start_TF4_CR_SelfRubric"] = eval_ifbench32_regime(student, tokenizer, tmpl, eval_ctx, ifbench32, "Start_Clean", [sp_tf4], tag="Start: TF4 SelfRubric->Inv3")
-    results["ifbench32_evals"]["PreQuery_TF4_CR_SelfRubric"] = eval_ifbench32_regime(student, tokenizer, tmpl, eval_ctx, ifbench32, "PreQuery_MultiTurn", [sp_tf4], tag="PreQuery-MultiTurn: TF4 SelfRubric")
-    results["ifbench32_evals"]["PostQuery_TF4_CR_SelfRubric"] = eval_ifbench32_regime(student, tokenizer, tmpl, eval_ctx, ifbench32, "PostQuery_Suffix", [sp_tf4], tag="PostQuery: TF4 SelfRubric")
-    save()
+    evaluate_teacher_free()
 
     results["total_elapsed_sec"] = round(time.time() - t_start, 1)
     save()
@@ -1202,4 +1209,10 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    parser = argparse.ArgumentParser(description="Evaluate CRSP construction methods.")
+    parser.add_argument(
+        "--teacher-free-only",
+        action="store_true",
+        help="Run Q2 training and IFBench evaluation without loading the RL teacher.",
+    )
+    main(teacher_free_only=parser.parse_args().teacher_free_only)

@@ -42,17 +42,29 @@ from typing import Any, Dict, List, Optional, Tuple
 
 os.environ["HF_HUB_DISABLE_IMPLICIT_TOKEN"] = "1"
 os.environ["TOKENIZERS_PARALLELISM"] = "false"
-os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
 
-sys.path.insert(0, "/content/cspd")
-sys.path.insert(0, "/content/IFBench")
 
 import torch
 import torch.nn.functional as F
-from datasets import load_dataset
 from transformers import AutoModelForCausalLM, AutoTokenizer
-import evaluation_lib as ifbench_eval
 
+from device_backend import (
+    empty_cache,
+    load_model_on_device,
+    resolve_device,
+)
+from experiment_config import (
+    STUDENT_ID,
+    TEACHER_IF_ID as IF_TEACHER_ID,
+    TEACHER_MATH_ID as MATH_TEACHER_ID,
+    exp1_teacher_data_path,
+    experiment_output_dir,
+    load_ifbench_evaluator,
+    read_ifbench_prompts,
+    read_teacher_trace_cache,
+    write_teacher_trace_cache,
+)
+from exp1_reproduce_cspd import eval_math_set, load_exp1_datasets
 from benchmarks import (
     SUPPORTED_IFEVAL_IDS,
     batch_generate_with_soft_prompts,
@@ -72,12 +84,8 @@ from cspd_core import (
     should_add_prefix,
 )
 
-STUDENT_ID = "Jackwang111/M2RL-SFT"
-IF_TEACHER_ID = "Jackwang111/M2RL-RL_IF"
-MATH_TEACHER_ID = "Jackwang111/M2RL-RL_Math"
 
-OUT_DIR = "/content/cspd/exp1b_results"
-os.makedirs(OUT_DIR, exist_ok=True)
+OUT_DIR = experiment_output_dir("exp1b_results")
 
 
 # ---------------------------------------------------------------------------
@@ -85,7 +93,7 @@ os.makedirs(OUT_DIR, exist_ok=True)
 # ---------------------------------------------------------------------------
 
 def load_ifbench_subset(n: int = 40, seed: int = 42) -> List[Any]:
-    all_inps = ifbench_eval.read_prompt_list("/content/IFBench/data/IFBench_test.jsonl")
+    all_inps = read_ifbench_prompts()
     # Stratify evenly across the 300 prompts so all constraint families are represented
     rng = random.Random(seed)
     idxs = list(range(len(all_inps)))
@@ -126,8 +134,8 @@ def eval_ifbench(
     strict_ok, loose_ok = 0, 0
     inst_strict_list, inst_loose_list = [], []
     for inp in ifbench_inps:
-        r_s = ifbench_eval.test_instruction_following_strict(inp, prompt_to_resp)
-        r_l = ifbench_eval.test_instruction_following_loose(inp, prompt_to_resp)
+        r_s = load_ifbench_evaluator().test_instruction_following_strict(inp, prompt_to_resp)
+        r_l = load_ifbench_evaluator().test_instruction_following_loose(inp, prompt_to_resp)
         strict_ok += int(r_s.follow_all_instructions)
         loose_ok += int(r_l.follow_all_instructions)
         inst_strict_list.extend(r_s.follow_instruction_list)
@@ -167,14 +175,17 @@ def collect_teacher_traces_and_eval_teachers(
     tmpl: ChatTemplateTokens,
     ifbench_inps: List[Any],
 ) -> Dict[str, Any]:
-    cache_path = os.path.join(OUT_DIR, "teacher_traces_v2.json")
-    if os.path.exists(cache_path):
+    cache_path = OUT_DIR / "teacher_traces_v2.json"
+    cached = read_teacher_trace_cache(cache_path)
+    if cached is not None and cached.get("math_val_traces"):
         print(f"Loading cached v2 traces from {cache_path}", flush=True)
-        return json.load(open(cache_path))
+        return cached
 
-    # Load any existing traces from exp1_results/teacher_data.json to save time
-    old_cache = "/content/cspd/exp1_results/teacher_data.json"
-    old_data = json.load(open(old_cache)) if os.path.exists(old_cache) else {}
+    from datasets import load_dataset
+
+    old_data = read_teacher_trace_cache(exp1_teacher_data_path()) or {}
+    math_val_traces = old_data.get("mech_math_traces", [])[:12]
+    math_test = [] if math_val_traces else load_exp1_datasets(seed=42)["math_test"]
 
     rng = random.Random(42)
 
@@ -187,10 +198,11 @@ def collect_teacher_traces_and_eval_teachers(
 
     # --- Math prompts from DigitalLearningGmbH/MATH-lighteval (Level 3-4) ---
     ds_math_tr = load_dataset("DigitalLearningGmbH/MATH-lighteval", split="train")
+    heldout_problems = {item["problem"].strip() for item in math_test}
     math_pool = []
     for row in ds_math_tr:
         lvl = str(row.get("level", ""))
-        if any(k in lvl for k in ["3", "4"]):
+        if any(k in lvl for k in ["3", "4"]) and row["problem"].strip() not in heldout_problems:
             math_pool.append(format_math_prompt(row["problem"]))
     rng.shuffle(math_pool)
     seen_m_q = {x["question"] for x in old_data.get("math_train_verified", [])}
@@ -201,9 +213,7 @@ def collect_teacher_traces_and_eval_teachers(
 
     # === 1A. IF Teacher: Official IFBench eval + 96 new IF traces ===
     print(f"\n=== Phase 1A: Loading IF RL Teacher ({IF_TEACHER_ID}) ===", flush=True)
-    t_if = AutoModelForCausalLM.from_pretrained(
-        IF_TEACHER_ID, dtype=torch.bfloat16, device_map="cuda", attn_implementation="sdpa"
-    )
+    t_if = load_model_on_device(AutoModelForCausalLM, IF_TEACHER_ID, resolve_device())
     t_if.eval()
     out["teacher_if_ifbench"] = eval_ifbench(
         t_if, tokenizer, tmpl, ifbench_inps, [], batch_size=40, max_new_tokens=3072, tag="Teacher M2RL-RL_IF"
@@ -228,13 +238,11 @@ def collect_teacher_traces_and_eval_teachers(
 
     del t_if
     gc.collect()
-    torch.cuda.empty_cache()
+    empty_cache(resolve_device())
 
     # === 1B. Math Teacher: 48 extra MATH traces ===
     print(f"\n=== Phase 1B: Loading Math RL Teacher ({MATH_TEACHER_ID}) ===", flush=True)
-    t_math = AutoModelForCausalLM.from_pretrained(
-        MATH_TEACHER_ID, dtype=torch.bfloat16, device_map="cuda", attn_implementation="sdpa"
-    )
+    t_math = load_model_on_device(AutoModelForCausalLM, MATH_TEACHER_ID, resolve_device())
     t_math.eval()
 
     print(f"Generating {len(extra_math_qs)} extra Math teacher traces...", flush=True)
@@ -250,16 +258,22 @@ def collect_teacher_traces_and_eval_teachers(
         if len(r_ids) >= 60:
             math_train_all.append({"question": q, "response": r})
     out["math_train_traces"] = math_train_all[:80]
-    # Strictly held-out MATH-500 test traces from Phase 1A of exp1!
-    out["math_val_traces"] = old_data.get("mech_math_traces", [])[:12]
+    if math_test:
+        _, records = eval_math_set(t_math, tokenizer, tmpl, math_test, [], tag="Teacher Math")
+        math_val_traces = [
+            {"question": format_math_prompt(row["problem"]), "response": row["response"]}
+            for row in records if row["correct"] and "</think>" in row["response"]
+        ][:12]
+    out["math_val_traces"] = math_val_traces
     print(f"  Math traces ready: train={len(out['math_train_traces'])}, heldout_val={len(out['math_val_traces'])} ({time.time()-t0:.1f}s)", flush=True)
 
     del t_math
     gc.collect()
-    torch.cuda.empty_cache()
+    empty_cache(resolve_device())
 
-    with open(cache_path, "w") as f:
-        json.dump(out, f)
+    if not math_val_traces:
+        raise ValueError(f"Math teacher {MATH_TEACHER_ID} produced no verified held-out traces for exp1b")
+    write_teacher_trace_cache(cache_path, out)
     return out
 
 
@@ -282,9 +296,7 @@ def precompute_teacher_targets(
     """
     t0 = time.time()
     print(f"Precomputing exact teacher targets for {tag} ({teacher_model_id})...", flush=True)
-    t_model = AutoModelForCausalLM.from_pretrained(
-        teacher_model_id, dtype=torch.bfloat16, device_map="cuda", attn_implementation="sdpa"
-    )
+    t_model = load_model_on_device(AutoModelForCausalLM, teacher_model_id, resolve_device())
     t_model.eval()
     t_embed = t_model.get_input_embeddings()
 
@@ -312,7 +324,9 @@ def precompute_teacher_targets(
 
     del t_model
     gc.collect()
-    torch.cuda.empty_cache()
+    empty_cache(resolve_device())
+    if not val_cache:
+        raise ValueError(f"No usable {tag} held-out traces for {teacher_model_id} after token filtering")
     print(f"  [{tag}] Cached {len(tr_cache)} train + {len(val_cache)} val teacher targets in {time.time()-t0:.1f}s", flush=True)
     return tr_cache, val_cache, prompt_stream
 
@@ -331,14 +345,16 @@ def eval_heldout_kl(
     system_text_ids: Optional[List[int]] = None,
     attention_mode: str = "full",
 ) -> float:
+    if not val_cache:
+        raise ValueError("Held-out KL requires at least one validation target")
     kls = []
     for q_ids, r_ids, t_lp in val_cache:
         lp, _ = compute_response_logprobs(
             student, s_embed, tmpl, soft_prompts, q_ids, r_ids,
             system_text_ids=system_text_ids, attention_mode=attention_mode,
         )
-        kls.append(mean_kl_divergence(t_lp.cuda(), lp))
-    return float(sum(kls) / max(1, len(kls)))
+        kls.append(mean_kl_divergence(t_lp.to(resolve_device()), lp))
+    return float(sum(kls) / len(kls))
 
 
 # ---------------------------------------------------------------------------
@@ -542,7 +558,7 @@ def analyze_token_shifts(
             tok_deltas.append((d_val, tokenizer.decode([tok_id])))
 
         # Track mean probabilities on discourse tokens (Fig. 11b style)
-        t_lp_c = t_lp[:n].cuda()
+        t_lp_c = t_lp[:n].to(resolve_device())
         for w, tid in watch_ids.items():
             watch_t_probs[w].append(t_lp_c[:, tid].exp().mean().item())
             watch_s_probs[w].append(s_lp[:n, tid].exp().mean().item())
@@ -575,6 +591,7 @@ def analyze_token_shifts(
 # ---------------------------------------------------------------------------
 
 def main():
+    OUT_DIR.mkdir(parents=True, exist_ok=True)
     t_start = time.time()
     print("=== Stage A (v2 Clean): Composable Soft-Prompt Distillation Reproduction ===", flush=True)
     tokenizer = AutoTokenizer.from_pretrained(STUDENT_ID)
@@ -599,7 +616,6 @@ def main():
     # Phase 1: Traces + Official IFBench Teacher Score
     traces = collect_teacher_traces_and_eval_teachers(tokenizer, tmpl, ifbench_inps)
     results["ifbench_evals"]["teacher_M2RL_RL_IF"] = traces["teacher_if_ifbench"]
-    save_results()
 
     # Precompute Exact Teacher Top-64 Train & Full-Vocab Val Logprobs
     if_tr_cache, if_val_cache, if_stream = precompute_teacher_targets(
@@ -610,12 +626,11 @@ def main():
         MATH_TEACHER_ID, tokenizer, tmpl, traces["math_train_traces"], traces["math_val_traces"],
         max_train_resp=768, max_val_resp=1024, topk=64, tag="Math",
     )
+    save_results()
 
     # Load Frozen Student ONCE
     print(f"\n=== Phase 2: Loading Frozen Student ({STUDENT_ID}) ===", flush=True)
-    student = AutoModelForCausalLM.from_pretrained(
-        STUDENT_ID, dtype=torch.bfloat16, device_map="cuda", attn_implementation="sdpa"
-    )
+    student = load_model_on_device(AutoModelForCausalLM, STUDENT_ID, resolve_device())
     student.eval()
     for p in student.parameters():
         p.requires_grad = False

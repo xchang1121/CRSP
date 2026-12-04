@@ -492,6 +492,13 @@ def mean_kl_divergence(teacher_logprobs: torch.Tensor, model_logprobs: torch.Ten
     return float(kl)
 
 
+def format_relative_kl_gain(kl: float, baseline_kl: float) -> str:
+    """Format the relative KL reduction when the baseline is positive."""
+    if baseline_kl > 0:
+        return f"{100.0 * (1.0 - kl / baseline_kl):+.2f}%"
+    return "N/A"
+
+
 # ---------------------------------------------------------------------------
 # 5. Core Distillation & Verification Utilities: Response-Only lm_head, EOS/Think Gates,
 #    Deterministic SHA-256 Prefix Sampling, Scaffold Audit & Safety Wrapper

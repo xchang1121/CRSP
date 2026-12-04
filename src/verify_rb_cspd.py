@@ -1,15 +1,18 @@
 """
-Fast 2-minute verification of:
+Verify:
 1. Rao-Blackwellized CSPD (exact conditional expectation of Eq. 1 = Forward KL from RL Teacher on teacher traces)
    vs naive 1-hot NLL on 35 IF traces -> check held-out G(A) (Eq. 5) & Attention Pathways K(A) (Eq. 6)!
 2. Check M2RL-RL_IF vs M2RL-SFT on IFEval with max_new_tokens=3072 (check closed_think!)
    and check whether IFBench_test is available on HuggingFace.
 """
-import collections, gc, json, math, os, random, sys, time
+import gc
+import math
+import os
+import random
+import time
+
 os.environ["HF_HUB_DISABLE_IMPLICIT_TOKEN"] = "1"
 os.environ["TOKENIZERS_PARALLELISM"] = "false"
-os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
-sys.path.insert(0, "/content/cspd")
 
 import torch
 import torch.nn.functional as F
@@ -20,6 +23,7 @@ from cspd_core import (
     MuonSoftPrompt,
     build_soft_prompt_inputs,
     compute_response_logprobs,
+    format_relative_kl_gain,
     get_qwen_template_tokens,
     init_soft_prompt_from_vocab,
     mean_kl_divergence,
@@ -27,13 +31,13 @@ from cspd_core import (
     sample_random_prefix,
     should_add_prefix,
 )
+from device_backend import empty_cache, load_model_on_device, resolve_device
+from experiment_config import STUDENT_ID, TEACHER_IF_ID, load_exp1_teacher_data
 
-STUDENT_ID = "Jackwang111/M2RL-SFT"
-IF_TEACHER_ID = "Jackwang111/M2RL-RL_IF"
 
+t_data = load_exp1_teacher_data()
 tokenizer = AutoTokenizer.from_pretrained(STUDENT_ID)
 tmpl = get_qwen_template_tokens(tokenizer)
-t_data = json.load(open("/content/cspd/exp1_results/teacher_data.json"))
 if_all = t_data["if_train_verified"]
 if_val = if_all[:14]
 if_tr = if_all[14:]  # 35 traces
@@ -60,9 +64,10 @@ def quick_if_eval(model, name, max_tok=3072):
     print(f"  [{name} @ {max_tok}] strict={100*ok/len(if_test24):.1f}% ({ok}/24) | closed_think={closed}/24 | avg_chars={avg_chars//24}", flush=True)
 
 print("=== 1. Check Teacher & Student on IFEval @ 3072 & precompute Teacher top-64 logprobs ===", flush=True)
-t_if = AutoModelForCausalLM.from_pretrained(IF_TEACHER_ID, dtype=torch.bfloat16, device_map="cuda", attn_implementation="sdpa")
+device = resolve_device()
+t_if = load_model_on_device(AutoModelForCausalLM, TEACHER_IF_ID, device)
 t_if.eval()
-quick_if_eval(t_if, "M2RL-RL_IF", 3072)
+quick_if_eval(t_if, TEACHER_IF_ID, 3072)
 t_embed = t_if.get_input_embeddings()
 
 # Precompute top-64 teacher distribution on 35 train traces (memory-light, exact 99.5%+ mass!)
@@ -88,23 +93,25 @@ with torch.no_grad():
         t_lp, _ = compute_response_logprobs(t_if, t_embed, tmpl, [], q_ids, r_ids)
         val_cache.append((q_ids, r_ids, t_lp.cpu()))
 
-del t_if
+del t_if, t_embed
 gc.collect()
-torch.cuda.empty_cache()
+empty_cache(device)
 
-student = AutoModelForCausalLM.from_pretrained(STUDENT_ID, dtype=torch.bfloat16, device_map="cuda", attn_implementation="sdpa")
+student = load_model_on_device(AutoModelForCausalLM, STUDENT_ID, device)
 student.eval()
 for p in student.parameters():
     p.requires_grad = False
-quick_if_eval(student, "M2RL-SFT", 3072)
+quick_if_eval(student, STUDENT_ID, 3072)
 s_embed = student.get_input_embeddings()
+student_device = s_embed.weight.device
+model_dtype = s_embed.weight.dtype
 
 # Baseline KL(T||S) on 14 held-out val traces
 kl_s = []
 with torch.no_grad():
     for q_ids, r_ids, t_lp in val_cache:
         s_lp, _ = compute_response_logprobs(student, s_embed, tmpl, [], q_ids, r_ids)
-        kl_s.append(mean_kl_divergence(t_lp.cuda(), s_lp))
+        kl_s.append(mean_kl_divergence(t_lp.to(s_lp.device), s_lp))
 kl_S = sum(kl_s) / len(kl_s)
 print(f"\n=== 2. Rao-Blackwellized CSPD on 35 IF traces (held-out baseline KL={kl_S:.5f}) ===", flush=True)
 
@@ -113,12 +120,12 @@ def eval_val(sp_tensor, mode="full"):
     with torch.no_grad():
         for q_ids, r_ids, t_lp in val_cache:
             lp, _ = compute_response_logprobs(student, s_embed, tmpl, [sp_tensor], q_ids, r_ids, attention_mode=mode)
-            kls.append(mean_kl_divergence(t_lp.cuda(), lp))
+            kls.append(mean_kl_divergence(t_lp.to(lp.device), lp))
     kl = sum(kls) / len(kls)
-    return kl, 100.0 * (1.0 - kl / kl_S)
+    return kl, format_relative_kl_gain(kl, kl_S)
 
 pad_id = tokenizer.pad_token_id or tokenizer.eos_token_id
-pad_vec = s_embed(torch.tensor([pad_id], device="cuda")).detach().to(torch.bfloat16)
+pad_vec = s_embed(torch.tensor([pad_id], device=student_device)).detach()
 
 sp = init_soft_prompt_from_vocab(s_embed.weight, num_vectors=256, seed=42)
 opt = MuonSoftPrompt([sp], lr=0.02, momentum=0.95, nesterov=True, ns_steps=5, rms_scale=0.2)
@@ -143,7 +150,9 @@ for step in range(1, 31):
         el, ll, top_is, top_ps = [], [], [], []
         for qt, qi, ri, ti, tp in sub:
             pf = sample_random_prefix(prompt_stream, rng, 128, 256) if should_add_prefix(qt) else None
-            e, l, _ = build_soft_prompt_inputs(s_embed, tmpl, [sp], qi, ri, None, pf, torch.device("cuda"), torch.bfloat16)
+            e, l, _ = build_soft_prompt_inputs(
+                s_embed, tmpl, [sp], qi, ri, prefix_F_ids=pf, model_dtype=model_dtype,
+            )
             el.append(e); ll.append(l); top_is.append(ti); top_ps.append(tp)
         be, bm, bl = pad_and_stack_train_batch(el, ll, pad_vec)
         out = student(inputs_embeds=be, attention_mask=bm)
@@ -153,8 +162,8 @@ for step in range(1, 31):
         for i in range(len(sub)):
             mask = shift_labels[i] != -100
             s_resp = shift_logits[i][mask].float()
-            ti = top_is[i].cuda()
-            tp = top_ps[i].float().cuda()
+            ti = top_is[i].to(student_device)
+            tp = top_ps[i].to(device=student_device, dtype=torch.float32)
             n = min(s_resp.size(0), ti.size(0))
             s_lp = F.log_softmax(s_resp[:n], dim=-1)
             s_top_lp = s_lp.gather(-1, ti[:n])
@@ -173,7 +182,7 @@ for step in range(1, 31):
 
     if step in [1, 5, 10, 15, 20, 30]:
         kl_v, g_v = eval_val(sp, "full")
-        print(f"  step {step:2d}/30 | rb_ce={sl/8:.4f} | heldout KL={kl_v:.5f} | G={g_v:+.2f}% | elapsed={time.time()-t0:.1f}s", flush=True)
+        print(f"  step {step:2d}/30 | rb_ce={sl/8:.4f} | heldout KL={kl_v:.5f} | G={g_v} | elapsed={time.time()-t0:.1f}s", flush=True)
 
 # Check Attention Pathways K(A) on held-out IF val traces!
 kl_full, g_full = eval_val(sp, "full")
@@ -182,7 +191,7 @@ kl_inp, _ = eval_val(sp, "input_only")
 kl_blk, _ = eval_val(sp, "blocked")
 denom = kl_S - kl_full
 print(f"\n=== 3. Held-out Attention Pathways K(A) (Eq. 6) ===", flush=True)
-print(f"  KL: student={kl_S:.5f}, full={kl_full:.5f} (G={g_full:+.2f}%), resp_only={kl_resp:.5f}, inp_only={kl_inp:.5f}, blocked={kl_blk:.5f}", flush=True)
+print(f"  KL: student={kl_S:.5f}, full={kl_full:.5f} (G={g_full}), resp_only={kl_resp:.5f}, inp_only={kl_inp:.5f}, blocked={kl_blk:.5f}", flush=True)
 if denom > 1e-6:
     print(f"  K(A): full=100.0%, response_only={100*(kl_S-kl_resp)/denom:.1f}%, "
           f"input_only={100*(kl_S-kl_inp)/denom:.1f}%, blocked={100*(kl_S-kl_blk)/denom:.1f}%", flush=True)

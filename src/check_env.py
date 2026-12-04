@@ -1,20 +1,42 @@
-import subprocess, sys, torch
+from importlib.metadata import PackageNotFoundError, version
+import platform
+import subprocess
+import sys
 
-print("=== GPU ===")
-print("CUDA available:", torch.cuda.is_available())
-if torch.cuda.is_available():
-    print("Device:", torch.cuda.get_device_name(0))
-    props = torch.cuda.get_device_properties(0)
-    print(f"VRAM: {props.total_memory / (1024**3):.1f} GB, BF16 supported: {torch.cuda.is_bf16_supported()}")
+import torch
+
+from device_backend import resolve_attention_implementation, resolve_device, resolve_dtype, runtime_info
+
+
+def print_runtime() -> None:
+    print("=== Runtime ===")
+    try:
+        device = resolve_device()
+        dtype = resolve_dtype(device)
+        attention = resolve_attention_implementation(device)
+        print(runtime_info(device, dtype, attention))
+    except Exception as exc:
+        print(f"Runtime detection failed: {type(exc).__name__}: {exc}")
+
+    print(f"Python: {sys.version.split()[0]}")
+    print(f"Platform: {platform.platform()}")
+    print(f"PyTorch: {torch.__version__}")
+
+    for package in [
+        "torch-npu", "transformers", "datasets", "accelerate", "peft",
+        "safetensors", "sympy", "huggingface-hub", "vllm", "vllm-ascend",
+    ]:
+        try:
+            print(f"{package}: {version(package)}")
+        except PackageNotFoundError:
+            print(f"{package}: NOT installed")
+
+
+print_runtime()
 
 print("\n=== Disk & RAM ===")
-print(subprocess.check_output(["df", "-h", "/content", "/"], text=True))
-print(subprocess.check_output(["free", "-h"], text=True))
-
-print("=== Packages ===")
-for pkg in ["torch", "transformers", "datasets", "accelerate", "peft", "sympy", "vllm", "huggingface_hub"]:
+for command in [["df", "-h"], ["free", "-h"]]:
     try:
-        m = __import__(pkg)
-        print(f"  {pkg}: {getattr(m, '__version__', 'installed')}")
-    except ImportError:
-        print(f"  {pkg}: NOT installed")
+        print(subprocess.check_output(command, text=True, stderr=subprocess.STDOUT))
+    except (FileNotFoundError, subprocess.CalledProcessError) as exc:
+        print(f"{' '.join(command)} unavailable: {exc}")

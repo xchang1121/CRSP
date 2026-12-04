@@ -32,16 +32,21 @@ from typing import Any, Dict, List, Optional, Tuple
 
 os.environ["HF_HUB_DISABLE_IMPLICIT_TOKEN"] = "1"
 os.environ["TOKENIZERS_PARALLELISM"] = "false"
-os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
 
-sys.path.insert(0, "/content/cspd")
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from transformers import AutoModelForCausalLM, AutoTokenizer
-from peft import LoraConfig, get_peft_model
 
+from device_backend import (
+    load_model_on_device,
+    resolve_device,
+)
+from experiment_config import (
+    STUDENT_ID as MODEL_ID,
+    experiment_output_dir,
+)
 from cspd_core import (
     ChatTemplateTokens,
     MuonSoftPrompt,
@@ -56,9 +61,7 @@ from cspd_core import (
 from domain_docs_data import DOCS, build_domain_datasets, grade_domain_response
 
 
-MODEL_ID = "Jackwang111/M2RL-SFT"
-OUT_DIR = "/content/cspd/exp2_results"
-os.makedirs(OUT_DIR, exist_ok=True)
+OUT_DIR = experiment_output_dir("exp2_results")
 
 
 # ---------------------------------------------------------------------------
@@ -484,15 +487,11 @@ def train_lora_on_domain(
 
 
 def main():
+    OUT_DIR.mkdir(parents=True, exist_ok=True)
     t_start = time.time()
     print(f"=== Stage B: Vertical-Domain Document Continual Learning (CSPD-Doc) ===", flush=True)
     tokenizer = AutoTokenizer.from_pretrained(MODEL_ID)
-    model = AutoModelForCausalLM.from_pretrained(
-        MODEL_ID,
-        dtype=torch.bfloat16,
-        device_map="cuda",
-        attn_implementation="sdpa",
-    )
+    model = load_model_on_device(AutoModelForCausalLM, MODEL_ID, resolve_device())
     model.eval()
     for p in model.parameters():
         p.requires_grad = False
@@ -608,6 +607,8 @@ def main():
     # 5. Baseline: Sequential LoRA Continual Learning (A -> B -> C)
     # ------------------------------------------------------------------
     print("\n--- Step 5: Sequential LoRA Baseline (Catastrophic Forgetting Comparison) ---", flush=True)
+    from peft import LoraConfig, get_peft_model
+
     lora_cfg = LoraConfig(
         r=16,
         lora_alpha=32,

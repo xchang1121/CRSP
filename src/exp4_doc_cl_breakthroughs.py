@@ -21,16 +21,12 @@ import json
 import math
 import os
 import random
-import sys
 import time
+from dataclasses import asdict
 from typing import Any, Dict, List, Optional, Tuple
 
 os.environ["HF_HUB_DISABLE_IMPLICIT_TOKEN"] = "1"
 os.environ["TOKENIZERS_PARALLELISM"] = "false"
-os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
-
-sys.path.insert(0, "/content/cspd")
-
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -47,6 +43,8 @@ from cspd_core import (
     pad_and_stack_train_batch,
     sample_random_prefix,
 )
+from device_backend import load_model_on_device, resolve_device, runtime_info
+from experiment_config import STUDENT_ID, experiment_output_dir
 from domain_docs_extended import (
     ABSTENTION_TEST_A,
     ABSTENTION_TRAIN_A,
@@ -69,9 +67,8 @@ from kv_prefix_core import (
     init_kv_prefix_from_tokens,
 )
 
-MODEL_ID = "Jackwang111/M2RL-SFT"
-OUT_DIR = "/content/cspd/exp4_results"
-os.makedirs(OUT_DIR, exist_ok=True)
+MODEL_ID = STUDENT_ID
+OUT_DIR = experiment_output_dir("exp4_results")
 
 
 # ---------------------------------------------------------------------------
@@ -521,6 +518,24 @@ def train_kv_prefix_doc(
 
 def main():
     t_start = time.time()
+    device = resolve_device()
+    runtime = asdict(runtime_info(device))
+    OUT_DIR.mkdir(parents=True, exist_ok=True)
+    res_path = OUT_DIR / "results.json"
+    if res_path.exists():
+        with res_path.open(encoding="utf-8") as f:
+            results = json.load(f)
+        old_runtime = results.get("runtime")
+        legacy_cuda = old_runtime is None and (
+            runtime["backend"], runtime["dtype"], runtime["attention_implementation"]
+        ) == ("cuda", "bfloat16", "sdpa")
+        if results.get("model") != MODEL_ID or (old_runtime != runtime and not legacy_cuda):
+            raise ValueError("Existing exp4 results use a different model or runtime. Set CRSP_OUTPUT_DIR.")
+        print(f"Resuming exp4 from existing {res_path} (runs={list(results.get('runs', {}).keys())})", flush=True)
+    else:
+        results = {"model": MODEL_ID, "runs": {}, "probes_A": {}, "cross_AB": {}, "meta": {}}
+    results["runtime"] = runtime
+
     print("=== Suite 2 (exp4): Vertical-Domain Document CL Breakthroughs ===", flush=True)
     tokenizer = AutoTokenizer.from_pretrained(MODEL_ID)
     tmpl = get_qwen_template_tokens(tokenizer)
@@ -528,22 +543,13 @@ def main():
     boundary_A, extrap_A = build_boundary_and_extrap_A()
     cross_AB = build_cross_doc_AB_tests()
 
-    model = AutoModelForCausalLM.from_pretrained(
-        MODEL_ID, dtype=torch.bfloat16, device_map="cuda", attn_implementation="sdpa"
-    )
+    model = load_model_on_device(AutoModelForCausalLM, MODEL_ID, device)
     model.eval()
     for p in model.parameters():
         p.requires_grad = False
 
-    res_path = os.path.join(OUT_DIR, "results.json")
-    if os.path.exists(res_path):
-        results = json.load(open(res_path))
-        print(f"Resuming exp4 from existing {res_path} (runs={list(results.get('runs', {}).keys())})", flush=True)
-    else:
-        results: Dict[str, Any] = {"model": MODEL_ID, "runs": {}, "probes_A": {}, "cross_AB": {}, "meta": {}}
-
     def save():
-        with open(res_path, "w") as f:
+        with res_path.open("w", encoding="utf-8") as f:
             json.dump(results, f, indent=2)
 
     # Generate Frozen-Student Null-Replay Answers (100% independent of all vertical docs!)
