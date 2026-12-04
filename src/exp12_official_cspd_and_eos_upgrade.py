@@ -34,18 +34,36 @@ import random
 import sys
 import tempfile
 import time
+from dataclasses import asdict
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 from urllib.request import urlopen
+from uuid import uuid4
 
 import torch
 import torch.nn.functional as F
-from datasets import load_dataset
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
-sys.path.insert(0, "/content/cspd")
-sys.path.insert(0, "/content/IFBench")
 
+from device_backend import (
+    empty_cache,
+    load_model_on_device,
+    max_memory_allocated,
+    reset_peak_memory_stats,
+    resolve_device,
+    runtime_info,
+    synchronize,
+    total_device_memory,
+)
+from experiment_config import (
+    RUN_ROOT,
+    STUDENT_ID,
+    TEACHER_IF_ID as IF_TEACHER_ID,
+    TEACHER_MATH_ID as MATH_TEACHER_ID,
+    experiment_output_dir,
+    model_reference,
+    write_experiment_json,
+)
 from benchmarks import batch_generate_with_soft_prompts, verify_math_response
 from cspd_core import (
     QWEN_END_TOKENS,
@@ -102,21 +120,44 @@ from virtual_tokens_export import (
     render_multislot_virtual_ids,
 )
 
-STUDENT_ID = "Jackwang111/M2RL-SFT"
-IF_TEACHER_ID = "Jackwang111/M2RL-RL_IF"
-MATH_TEACHER_ID = "Jackwang111/M2RL-RL_Math"
 
 REF_MANIFEST_ENV = "REF_PROMPT_MANIFEST"
-DEFAULT_MANIFEST_PATH = "/content/cspd/ref_prompts_manifest.json"
+DEFAULT_MANIFEST_PATH = str(RUN_ROOT / "ref_prompts_manifest.json")
 
-OUT_DIR = "/content/cspd/exp12_results"
-os.makedirs(OUT_DIR, exist_ok=True)
-RESULT_PATH = os.path.join(OUT_DIR, "exp12_results.json")
+OUT_DIR = experiment_output_dir("exp12_results")
+RESULT_PATH = OUT_DIR / "exp12_results.json"
+EOS_MODULE_PATH = OUT_DIR / "exp12_eos_modules.pt"
+EOS_MODULE_KEYS = ("kv_if_eos", "kv_math_eos", "sp_alg1_if_eos", "sp_alg1_math_eos")
 
 
 def save_results(res: Dict[str, Any]):
-    with open(RESULT_PATH, "w", encoding="utf-8") as f:
-        json.dump(res, f, indent=2, ensure_ascii=False)
+    write_experiment_json(RESULT_PATH, res, indent=2)
+
+
+def save_eos_modules(run_id: str, modules: Dict[str, torch.Tensor]) -> None:
+    with tempfile.TemporaryDirectory(dir=EOS_MODULE_PATH.parent) as tmp_dir:
+        pending = Path(tmp_dir) / EOS_MODULE_PATH.name
+        torch.save({"run_id": run_id, **modules}, pending)
+        pending.replace(EOS_MODULE_PATH)
+
+
+def load_resume_checkpoint(run_config: Dict[str, Any]) -> Tuple[Dict[str, Any], Dict[str, torch.Tensor]]:
+    if not RESULT_PATH.is_file() or not EOS_MODULE_PATH.is_file():
+        raise FileNotFoundError(f"--resume-de requires both {RESULT_PATH} and {EOS_MODULE_PATH}")
+    with RESULT_PATH.open(encoding="utf-8") as stream:
+        results = json.load(stream)
+    meta = results.get("meta", {}) if isinstance(results, dict) else {}
+    run_id = meta.get("run_id") if isinstance(meta, dict) else None
+    if not isinstance(run_id, str) or not run_id or meta.get("configuration") != run_config:
+        raise ValueError(
+            f"Cannot resume {RESULT_PATH}: missing run metadata or different models or runtime. "
+            "Use CRSP_OUTPUT_DIR to start a fresh run in a separate directory."
+        )
+    checkpoint = torch.load(EOS_MODULE_PATH, map_location="cpu", weights_only=True)
+    if (not isinstance(checkpoint, dict) or checkpoint.get("run_id") != run_id
+            or any(not isinstance(checkpoint.get(key), torch.Tensor) for key in EOS_MODULE_KEYS)):
+        raise ValueError(f"Cannot resume: {EOS_MODULE_PATH} does not contain the EOS modules for {RESULT_PATH}")
+    return results, {key: checkpoint[key] for key in EOS_MODULE_KEYS}
 
 
 # ---------------------------------------------------------------------------
@@ -277,9 +318,7 @@ def cache_complete_eos_teacher_top64(
     """
     t0 = time.time()
     print(f"  [EOS-Cache {tag:14s}] Loading {model_id} for {len(items)} prompts (max_gen={max_resp_gen})...", flush=True)
-    teacher = AutoModelForCausalLM.from_pretrained(
-        model_id, dtype=torch.bfloat16, device_map="cuda", attn_implementation="sdpa"
-    )
+    teacher = load_model_on_device(AutoModelForCausalLM, model_id, resolve_device())
     teacher.eval()
     device = next(teacher.parameters()).device
     dtype = next(teacher.parameters()).dtype
@@ -330,7 +369,7 @@ def cache_complete_eos_teacher_top64(
     }
     del teacher
     gc.collect()
-    torch.cuda.empty_cache()
+    empty_cache(resolve_device())
     print(
         f"  [EOS-Cache {tag:14s}] kept={stats['kept']} (verified={stats['verified_closed_eos']}, "
         f"closed_eos={stats['total_closed_eos']}/{len(items)}, mean_tok={stats['mean_resp_tokens']}) in {stats['elapsed_sec']}s",
@@ -379,7 +418,7 @@ def cache_kv_complete_eos_self_targets(
         for row in out_ids:
             all_outs.append(tokenizer.decode(row[ml:], skip_special_tokens=True))
         del inp, sm, am, out_ids
-        torch.cuda.empty_cache()
+        empty_cache(resolve_device())
 
     kept_pairs = []
     for p, r in zip(prompts, all_outs):
@@ -519,13 +558,14 @@ def eval_layerwise_causal_pathway(
     tag: str = "",
 ) -> Dict[str, Any]:
     """
-    36-layer cumulative direct-path (R -> module) causal ablation:
+    Cumulative direct-path (R -> module) causal ablation:
       - open_first_l: response tokens may attend to module ONLY in layers [0, l)
-      - open_last_l:  response tokens may attend to module ONLY in layers [l, 36)
-    Uses exact causal additive mask inside hooked F.scaled_dot_product_attention (zero OOM).
+      - open_last_l:  response tokens may attend to module ONLY in layers [l, n_layers)
+    Applies an additive causal mask to the selected attention layers.
     """
     t0 = time.time()
     n_layers = int(student.config.num_hidden_layers)
+    cutpoints = sorted({0, n_layers, *(l for l in cutpoints if 0 < l < n_layers)})
     device = next(student.parameters()).device
     dtype = next(student.parameters()).dtype
     s_emb = student.get_input_embeddings()
@@ -539,7 +579,7 @@ def eval_layerwise_causal_pathway(
     )
     base_kl, full_kl = rb["kl"], rf["kl"]
 
-    orig_sdpa = F.scaled_dot_product_attention
+    attention_layers = student.model.layers
 
     def run_with_blocked_layers(blocked_layers: Set[int]) -> float:
         kls = []
@@ -573,25 +613,34 @@ def eval_layerwise_causal_pathway(
                 resp_s = int((l[0] != -100).nonzero()[0].item())
                 resp_q_start = resp_s - 1
 
-            state = {"call": 0}
+            called = set()
+            prefix_len = L_kv if mode == "kv" else 0
 
-            def hooked_sdpa(q, k, v, attn_mask=None, dropout_p=0.0, is_causal=False, scale=None, enable_gqa=False):
-                li = state["call"] % n_layers
-                state["call"] += 1
-                if li not in blocked_layers:
-                    return orig_sdpa(q, k, v, attn_mask=attn_mask, dropout_p=dropout_p, is_causal=is_causal, scale=scale, enable_gqa=enable_gqa)
-                ql, kl = q.size(-2), k.size(-2)
-                neg_inf = torch.finfo(q.dtype).min
-                if attn_mask is not None and attn_mask.dtype != torch.bool:
-                    m = attn_mask.clone()
+            def block_prompt_attention(module, args, kwargs):
+                called.add(module.layer_idx)
+                hidden = kwargs["hidden_states"] if "hidden_states" in kwargs else args[0]
+                attn_mask = kwargs.get("attention_mask")
+                negative = torch.finfo(hidden.dtype).min
+                if attn_mask is None:
+                    query_len = hidden.size(1)
+                    attn_mask = torch.full(
+                        (1, 1, query_len, query_len + prefix_len), negative,
+                        dtype=hidden.dtype, device=hidden.device,
+                    ).triu(diagonal=1 + prefix_len)
+                elif attn_mask.dtype == torch.bool:
+                    attn_mask = torch.zeros_like(attn_mask, dtype=hidden.dtype).masked_fill(~attn_mask, negative)
                 else:
-                    # Build exact causal mask accounting for past_key_values offset (kl - ql)
-                    m = torch.triu(torch.full((1, 1, ql, kl), neg_inf, dtype=q.dtype, device=q.device), diagonal=1 + (kl - ql))
-                m[:, :, resp_q_start:, mod_s:mod_e] = neg_inf
-                return orig_sdpa(q, k, v, attn_mask=m, dropout_p=dropout_p, is_causal=False, scale=scale, enable_gqa=enable_gqa)
+                    attn_mask = attn_mask.clone()
+                attn_mask[..., resp_q_start:, mod_s:mod_e] = negative
+                kwargs["attention_mask"] = attn_mask
+                return args, kwargs
 
-            F.scaled_dot_product_attention = hooked_sdpa
+            hooks = []
             try:
+                for layer in blocked_layers:
+                    hooks.append(attention_layers[layer].self_attn.register_forward_pre_hook(
+                        block_prompt_attention, with_kwargs=True,
+                    ))
                 if mode == "kv":
                     bi = torch.tensor([ids], dtype=torch.long, device=device)
                     bm = torch.ones_like(bi)
@@ -603,7 +652,10 @@ def eval_layerwise_causal_pathway(
                     z = compute_response_logits_fast(student, e, l)[0]
                     del e, l
             finally:
-                F.scaled_dot_product_attention = orig_sdpa
+                for hook in hooks:
+                    hook.remove()
+            if called != blocked_layers:
+                raise RuntimeError(f"Expected attention blocks {blocked_layers}, reached {called}")
 
             n = min(z.size(0), ti.size(0))
             logp = F.log_softmax(z[:n], dim=-1)
@@ -639,8 +691,8 @@ def eval_layerwise_causal_pathway(
         "open_last_l_to_36": open_last,
         "elapsed_sec": round(time.time() - t0, 1),
     }
-    sf = " | ".join(f"0..{l}:{open_first[str(l)]['recovery_vs_base_pct']:+5.1f}%" for l in [0, 8, 12, 16, 24, 36])
-    sl = " | ".join(f"{l}..36:{open_last[str(l)]['recovery_vs_base_pct']:+5.1f}%" for l in [0, 8, 12, 16, 24, 36])
+    sf = " | ".join(f"0..{l}:{open_first[str(l)]['recovery_vs_base_pct']:+5.1f}%" for l in cutpoints)
+    sl = " | ".join(f"{l}..{n_layers}:{open_last[str(l)]['recovery_vs_base_pct']:+5.1f}%" for l in cutpoints)
     print(f"  [Pathway {tag:22s}] sanity_diff={res['sanity_diff']:.6f} | first=[{sf}] | last=[{sl}] ({res['elapsed_sec']}s)", flush=True)
     return res
 
@@ -672,17 +724,17 @@ def benchmark_response_only_lm_head(student, tmpl, ctx_bundles, sp: torch.Tensor
         student.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
 
         # Full logits baseline
-        torch.cuda.empty_cache()
-        torch.cuda.reset_peak_memory_stats()
-        torch.cuda.synchronize()
+        empty_cache(resolve_device())
+        reset_peak_memory_stats(resolve_device())
+        synchronize(resolve_device())
         t0 = time.time()
         res_full = student(inputs_embeds=e)
         z_full = res_full.logits[0, :-1, :][l[0, 1:] != -100].float()
         loss_full = F.cross_entropy(z_full, l[0, 1:][l[0, 1:] != -100])
         loss_full.backward()
-        torch.cuda.synchronize()
+        synchronize(resolve_device())
         full_ms = round((time.time() - t0) * 1000.0, 1)
-        full_peak_mb = round(torch.cuda.max_memory_allocated() / (1024 * 1024), 1)
+        full_peak_mb = round(max_memory_allocated(resolve_device()) / (1024 * 1024), 1)
         z_full_ref = z_full.detach().clone()
         del res_full, z_full, loss_full
         sp_var.grad = None
@@ -693,23 +745,23 @@ def benchmark_response_only_lm_head(student, tmpl, ctx_bundles, sp: torch.Tensor
             sys_text_ids=cb["sys_text_ids"], history_turns_ids=cb["history_turns_ids"], rag_ids=cb["rag_ids"],
             sp_post_query=[sp_var], device=device, model_dtype=dtype,
         )
-        torch.cuda.empty_cache()
-        torch.cuda.reset_peak_memory_stats()
-        torch.cuda.synchronize()
+        empty_cache(resolve_device())
+        reset_peak_memory_stats(resolve_device())
+        synchronize(resolve_device())
         t1 = time.time()
         z_fast = compute_response_logits_fast(student, e2, l2)[0]
         loss_fast = F.cross_entropy(z_fast, l2[0, 1:][l2[0, 1:] != -100])
         loss_fast.backward()
-        torch.cuda.synchronize()
+        synchronize(resolve_device())
         fast_ms = round((time.time() - t1) * 1000.0, 1)
-        fast_peak_mb = round(torch.cuda.max_memory_allocated() / (1024 * 1024), 1)
+        fast_peak_mb = round(max_memory_allocated(resolve_device()) / (1024 * 1024), 1)
         max_diff = float((z_fast.detach() - z_full_ref).abs().max().item())
 
         student.gradient_checkpointing_disable()
         student.eval()
         student.config.use_cache = True
         del e, l, e2, l2, z_fast, loss_fast, z_full_ref
-        torch.cuda.empty_cache()
+        empty_cache(resolve_device())
 
         out[str(L)] = {
             "total_seq_len": T_total,
@@ -743,14 +795,16 @@ def verify_virtual_token_export_and_tied_hazard(
 
     device = next(student.parameters()).device
     dtype = next(student.parameters()).dtype
-    src_dir = Path(hf_hub_download(STUDENT_ID, "config.json", local_files_only=True)).parent
+    src_dir = Path(STUDENT_ID)
+    if not src_dir.is_dir():
+        src_dir = Path(hf_hub_download(STUDENT_ID, "config.json", local_files_only=True)).parent
 
     with tempfile.TemporaryDirectory(prefix="cspd_vtok_") as tmp:
         dst = Path(tmp) / "derived"
         meta = build_derived_virtual_checkpoint(
             src_dir, dst, [("official_I", official_i), ("alg1_crsp_IF", crsp_if)]
         )
-        derived = AutoModelForCausalLM.from_pretrained(str(dst), dtype=dtype, device_map="cuda", attn_implementation="sdpa")
+        derived = load_model_on_device(AutoModelForCausalLM, str(dst), resolve_device())
         derived.eval()
 
         q_ids = tokenizer.encode("Write a 2-sentence summary in uppercase.", add_special_tokens=False)
@@ -795,7 +849,7 @@ def verify_virtual_token_export_and_tied_hazard(
         masked_ids = build_hard_output_mask_ids(len(tokenizer), meta["extended_vocab_size"])
         del derived
         gc.collect()
-        torch.cuda.empty_cache()
+        empty_cache(resolve_device())
 
     res = {
         "original_vocab_size": orig_v,
@@ -878,7 +932,18 @@ def run_parts_d_and_e(
 # ---------------------------------------------------------------------------
 
 def main():
+    OUT_DIR.mkdir(parents=True, exist_ok=True)
     t0 = time.time()
+    device = resolve_device()
+    runtime = asdict(runtime_info(device))
+    run_config = {
+        "model": model_reference(STUDENT_ID),
+        "if_teacher": model_reference(IF_TEACHER_ID),
+        "math_teacher": model_reference(MATH_TEACHER_ID),
+        "runtime": runtime,
+    }
+    resume = load_resume_checkpoint(run_config) if "--resume-de" in sys.argv else None
+
     print("=" * 94, flush=True)
     print("Suite 10 (exp12): Reference Step-200 CSPD Audit, Complete-EOS Upgrade & 36-Layer Pathway", flush=True)
     print("=" * 94, flush=True)
@@ -889,6 +954,28 @@ def main():
     tmpl = get_qwen_template_tokens(tokenizer)
 
     if_train96, ifeval_test96, ifbench64, math_train64, math_test48, _, _, _ = load_datasets_exp9()
+    ifeval48 = ifeval_test96[:48]
+    ifbench32 = ifbench64[:32]
+    math32 = math_test48[:32]
+    ctx_bundles = build_long_context_bundles(tokenizer, tmpl, LENGTHS_SWEEP)
+
+    if resume is not None:
+        print("\n--- RESUME MODE (--resume-de): Loaded matching results and EOS modules ---", flush=True)
+        results, modules = resume
+        student = load_model_on_device(AutoModelForCausalLM, STUDENT_ID, device)
+        student.requires_grad_(False)
+        student.eval()
+        model_device = next(student.parameters()).device
+        off_p, _ = fetch_official_prompts(model_device)
+        kv_if, kv_math, sp_if, sp_math = (modules[key].to(model_device) for key in EOS_MODULE_KEYS)
+        run_parts_d_and_e(
+            student, tokenizer, tmpl, ctx_bundles, off_p, kv_if, kv_math, sp_if, sp_math,
+            math32, ifbench32, ifeval48, results, t0,
+        )
+        return
+
+    from datasets import load_dataset
+
     # Expand Math train pool to 96 Level 3-4 problems so strict EOS+verified filter gets >=48 clean traces
     ds_math_tr = load_dataset("DigitalLearningGmbH/MATH-lighteval", split="train")
     m_test_set = {x["prompt"] for x in math_test48}
@@ -906,16 +993,13 @@ def main():
 
     if_val_prompts = [x["prompt"] for x in ifeval_test96[:24]]
     math_val_prompts = [x["prompt"] for x in math_test48[:24]]
-    ifeval48 = ifeval_test96[:48]
-    ifbench32 = ifbench64[:32]
-    math32 = math_test48[:32]
-
-    ctx_bundles = build_long_context_bundles(tokenizer, tmpl, LENGTHS_SWEEP)
 
     results: Dict[str, Any] = {
         "meta": {
-            "gpu": torch.cuda.get_device_name(0),
-            "vram_gb": round(torch.cuda.get_device_properties(0).total_memory / 1e9, 1),
+            "run_id": uuid4().hex,
+            "configuration": run_config,
+            "gpu": runtime["device_name"],
+            "vram_gb": round(total_device_memory(device) / 1e9, 1),
             "scaffold_verified": True,
             "actual_ctx_tokens": {str(k): v["actual_ctx_tokens"] for k, v in ctx_bundles.items()},
         },
@@ -928,25 +1012,6 @@ def main():
         "partD_engineering_verify": {},
         "partE_e2e_benchmarks": {"math32": {}, "ifbench32": {}, "ifeval48": {}},
     }
-
-    if "--resume-de" in sys.argv and os.path.exists(RESULT_PATH) and os.path.exists(os.path.join(OUT_DIR, "exp12_eos_modules.pt")):
-        print("\n--- RESUME MODE (--resume-de): Loading existing exp12_results.json & exp12_eos_modules.pt ---", flush=True)
-        results = json.load(open(RESULT_PATH, "r", encoding="utf-8"))
-        student = AutoModelForCausalLM.from_pretrained(
-            STUDENT_ID, dtype=torch.bfloat16, device_map="cuda", attn_implementation="sdpa"
-        )
-        for p in student.parameters():
-            p.requires_grad_(False)
-        student.eval()
-        device = next(student.parameters()).device
-        off_p, _ = fetch_official_prompts(device)
-        mods = torch.load(os.path.join(OUT_DIR, "exp12_eos_modules.pt"), map_location=device, weights_only=True)
-        run_parts_d_and_e(
-            student, tokenizer, tmpl, ctx_bundles, off_p,
-            mods["kv_if_eos"], mods["kv_math_eos"], mods["sp_alg1_if_eos"], mods["sp_alg1_math_eos"],
-            math32, ifbench32, ifeval48, results, t0,
-        )
-        return
 
     # ------------------------------------------------------------------
     # PHASE 1: Cache Val Targets (consistent with exp10/11) + Complete-EOS Train Targets
@@ -971,9 +1036,7 @@ def main():
     results["partB_eos_training"]["teacher_eos_stats"] = {"if": if_eos_stats, "math": math_eos_stats}
 
     print(f"\n--- Loading Frozen Backbone: {STUDENT_ID} ---", flush=True)
-    student = AutoModelForCausalLM.from_pretrained(
-        STUDENT_ID, dtype=torch.bfloat16, device_map="cuda", attn_implementation="sdpa"
-    )
+    student = load_model_on_device(AutoModelForCausalLM, STUDENT_ID, device)
     for p in student.parameters():
         p.requires_grad_(False)
     student.eval()
@@ -1103,9 +1166,14 @@ def main():
         "kv_self_if_stats": s_kv_if, "kv_self_math_stats": s_kv_math,
         "alg1_if_meta": m_a1_if, "alg1_math_meta": m_a1_math,
     })
-    torch.save(
-        {"kv_if_eos": kv_if_eos.cpu(), "kv_math_eos": kv_math_eos.cpu(), "sp_alg1_if_eos": sp_alg1_if_eos.cpu(), "sp_alg1_math_eos": sp_alg1_math_eos.cpu()},
-        os.path.join(OUT_DIR, "exp12_eos_modules.pt"),
+    save_eos_modules(
+        results["meta"]["run_id"],
+        {
+            "kv_if_eos": kv_if_eos.cpu(),
+            "kv_math_eos": kv_math_eos.cpu(),
+            "sp_alg1_if_eos": sp_alg1_if_eos.cpu(),
+            "sp_alg1_math_eos": sp_alg1_math_eos.cpu(),
+        },
     )
     save_results(results)
 

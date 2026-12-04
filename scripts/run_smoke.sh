@@ -13,6 +13,7 @@ echo "=== upload files ==="
 colab upload -s cspd "$ROOT/src/cspd_core.py" cspd/cspd_core.py
 colab upload -s cspd "$ROOT/src/benchmarks.py" cspd/benchmarks.py
 colab upload -s cspd "$ROOT/src/domain_docs_data.py" cspd/domain_docs_data.py
+colab upload -s cspd "$ROOT/src/device_backend.py" cspd/device_backend.py
 
 echo "=== run smoke test ==="
 colab exec -s cspd -f "$ROOT/src/smoke_test.py"

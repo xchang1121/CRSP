@@ -21,10 +21,13 @@ Part B — Live Multi-Tenant Prefix-Caching Serving Benchmark (vLLM Automatic Pr
   comparing Start-Fixed CSPD vs Sliding-Slot CRSP (PreQuery/PostQuery) + virtual-token output masking.
 """
 
+import argparse
 import gc
+import hashlib
 import json
 import math
 import os
+from pathlib import Path
 import random
 import statistics
 import subprocess
@@ -35,15 +38,20 @@ from typing import Any, Dict, List, Optional, Tuple
 
 os.environ["HF_HUB_DISABLE_IMPLICIT_TOKEN"] = "1"
 os.environ["TOKENIZERS_PARALLELISM"] = "false"
-os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
 
-sys.path.insert(0, "/content/cspd")
 
 import torch
 import torch.nn.functional as F
-from datasets import load_dataset
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
+from device_backend import (
+    device_name,
+    empty_cache,
+    load_model_on_device,
+    resolve_device,
+    total_device_memory,
+)
+from experiment_config import STUDENT_ID, experiment_output_dir
 from benchmarks import SUPPORTED_IFEVAL_IDS
 from cspd_core import (
     ChatTemplateTokens,
@@ -83,11 +91,9 @@ from kv_prefix_core import (
     make_mutable_kv_cache,
     make_readonly_kv_cache,
 )
-from virtual_tokens_export import build_derived_virtual_checkpoint, build_hard_output_mask_ids
+from virtual_tokens_export import build_derived_virtual_checkpoint
 
-OUT_DIR = "/content/cspd/exp15_results"
-os.makedirs(OUT_DIR, exist_ok=True)
-RESULT_PATH = os.path.join(OUT_DIR, "exp15_results.json")
+OUT_DIR = experiment_output_dir("exp15_results")
 
 # Candidate ungated 7B/8B cross-architecture high-RL-gap pairs (non-tied embeddings, distinct depth/width)
 BACKBONE_CANDIDATES = [
@@ -96,9 +102,11 @@ BACKBONE_CANDIDATES = [
 ]
 
 
-def save_results(res: Dict[str, Any]):
-    with open(RESULT_PATH, "w", encoding="utf-8") as f:
-        json.dump(res, f, indent=2, ensure_ascii=False)
+def save_results(res: Dict[str, Any], path: Path) -> None:
+    with tempfile.TemporaryDirectory(dir=path.parent) as tmp_dir:
+        pending = Path(tmp_dir) / path.name
+        pending.write_text(json.dumps(res, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        pending.replace(path)
 
 
 # ---------------------------------------------------------------------------
@@ -143,6 +151,13 @@ def extract_generic_chat_template(tokenizer) -> ChatTemplateTokens:
 
 
 def pick_available_pair() -> Tuple[str, str, str]:
+    student = os.getenv("CRSP_SECOND_MODEL_ID")
+    teacher = os.getenv("CRSP_SECOND_TEACHER_ID")
+    if student and teacher:
+        return "configured", student, teacher
+    if student or teacher:
+        raise ValueError("Set both CRSP_SECOND_MODEL_ID and CRSP_SECOND_TEACHER_ID")
+
     from huggingface_hub import HfApi
     api = HfApi()
     for label, s_id, t_id in BACKBONE_CANDIDATES:
@@ -169,7 +184,7 @@ def batch_generate_plain_generic(
     model.config.use_cache = True
     torch.manual_seed(seed)
     outs = []
-    vram_gb = torch.cuda.get_device_properties(0).total_memory / 1e9 if torch.cuda.is_available() else 40.0
+    vram_gb = (total_device_memory(resolve_device()) or 40_000_000_000) / 1e9
     if vram_gb < 30.0:
         batch_size = min(batch_size, 8)
     for st in range(0, len(prompts), batch_size):
@@ -206,7 +221,7 @@ def batch_generate_plain_generic(
         for row in out_ids:
             outs.append(tokenizer.decode(row[ml:], skip_special_tokens=True))
         del inp, sm, out_ids
-        torch.cuda.empty_cache()
+        empty_cache(resolve_device())
     return outs
 
 
@@ -217,7 +232,7 @@ def cache_teacher_top64_generic(
 ) -> List[Dict[str, Any]]:
     t0 = time.time()
     print(f"  [8B Teacher Cache] Loading {teacher_id} for {len(prompts)} prompts...", flush=True)
-    teacher = AutoModelForCausalLM.from_pretrained(teacher_id, dtype=torch.bfloat16, device_map="cuda", attn_implementation="sdpa")
+    teacher = load_model_on_device(AutoModelForCausalLM, teacher_id, resolve_device())
     teacher.eval()
     device, dtype = next(teacher.parameters()).device, next(teacher.parameters()).dtype
     t_emb = teacher.get_input_embeddings()
@@ -239,7 +254,7 @@ def cache_teacher_top64_generic(
         del e, l, z
     del teacher
     gc.collect()
-    torch.cuda.empty_cache()
+    empty_cache(resolve_device())
     print(f"  [8B Teacher Cache] Cached {len(cache)} traces in {time.time()-t0:.1f}s", flush=True)
     return cache
 
@@ -438,6 +453,8 @@ def eval_6slots_generic(student, tokenizer, tmpl, val_cache, mode: str, sp=None,
 
 
 def run_partA_second_backbone(results: Dict[str, Any]):
+    from datasets import load_dataset
+
     print("\n=== PART A: Second Model Family / 8B-Scale Validation ===", flush=True)
     label, s_id, t_id = pick_available_pair()
     tokenizer = AutoTokenizer.from_pretrained(s_id)
@@ -453,17 +470,24 @@ def run_partA_second_backbone(results: Dict[str, Any]):
     random.Random(42).shuffle(prompts)
     tr_prompts, val_prompts = prompts[:48], prompts[48:72]
 
-    cache_pt = os.path.join(OUT_DIR, f"{label}_teacher_cache.pt")
-    if os.path.exists(cache_pt):
-        all_cache = torch.load(cache_pt, weights_only=False)
+    cache_key = label
+    if label == "configured":
+        pair_digest = hashlib.sha256(json.dumps([s_id, t_id]).encode("utf-8")).hexdigest()
+        cache_key = f"{label}_{pair_digest}"
+    cache_pt = OUT_DIR / f"{cache_key}_teacher_cache.pt"
+    if cache_pt.exists():
+        all_cache = torch.load(cache_pt, map_location="cpu", weights_only=True)
         print(f"  [8B Teacher Cache] Loaded {len(all_cache)} cached traces from {cache_pt}", flush=True)
     else:
         all_cache = cache_teacher_top64_generic(t_id, tokenizer, tmpl, tr_prompts + val_prompts, seed=777)
-        torch.save(all_cache, cache_pt)
+        with tempfile.TemporaryDirectory(dir=OUT_DIR) as tmp_dir:
+            pending = Path(tmp_dir) / cache_pt.name
+            torch.save(all_cache, pending)
+            pending.replace(cache_pt)
     val_cache = all_cache[-20:]
     tr_cache = all_cache[:-20]
 
-    student = AutoModelForCausalLM.from_pretrained(s_id, dtype=torch.bfloat16, device_map="cuda", attn_implementation="sdpa")
+    student = load_model_on_device(AutoModelForCausalLM, s_id, resolve_device())
     student.eval()
     for p in student.parameters():
         p.requires_grad = False
@@ -615,11 +639,10 @@ def run_partA_second_backbone(results: Dict[str, Any]):
     print("  [8B Private Doc HeliosPay]", partA["private_doc_helios"], flush=True)
 
     results["partA_second_backbone"] = partA
-    save_results(results)
 
     del student, sp_start, sp_pr, kv_16, sp_crsp, sp_alg1, kv_doc
     gc.collect()
-    torch.cuda.empty_cache()
+    empty_cache(resolve_device())
 
 
 # ---------------------------------------------------------------------------
@@ -632,12 +655,20 @@ import torch
 from transformers import AutoTokenizer
 from vllm import LLM, SamplingParams
 from vllm.inputs import TokensPrompt
+from vllm.platforms import current_platform
 
 ckpt_dir = sys.argv[1]
 out_json = sys.argv[2]
 orig_vocab = int(sys.argv[3])
 n_vtoks = int(sys.argv[4])
 tok_vocab = int(sys.argv[5])
+smoke_only = sys.argv[6] == "smoke"
+expected_backend = sys.argv[7]
+if current_platform.device_type != expected_backend:
+    raise RuntimeError(
+        f"CRSP selected {expected_backend} but vLLM selected {current_platform.device_type}. "
+        "Use a vLLM installation for the selected device."
+    )
 
 tokenizer = AutoTokenizer.from_pretrained(ckpt_dir)
 
@@ -671,22 +702,15 @@ llm = LLM(
     enable_prefix_caching=True,
     disable_log_stats=False,
     gpu_memory_utilization=0.80,
-    max_model_len=6144,
-    enforce_eager=False,
+    max_model_len=2048 if smoke_only else 6144,
+    enforce_eager=smoke_only,
 )
 
-# Mask ONLY the 395 padded + virtual token IDs (tok_vocab .. orig_vocab + n_vtoks - 1),
-# staying strictly within vLLM v1's per-request logit_bias cap (<= 1024 tokens)!
-blocked_ids = list(range(tok_vocab, orig_vocab + n_vtoks))
-try:
-    sp_safe = SamplingParams(temperature=0.0, max_tokens=64, logit_bias={tid: -1e9 for tid in blocked_ids})
-    sp_ttft = SamplingParams(temperature=0.0, max_tokens=1, logit_bias={tid: -1e9 for tid in blocked_ids})
-    mask_bias_used = -1e9
-except Exception:
-    sp_safe = SamplingParams(temperature=0.0, max_tokens=64, logit_bias={tid: -100.0 for tid in blocked_ids})
-    sp_ttft = SamplingParams(temperature=0.0, max_tokens=1, logit_bias={tid: -100.0 for tid in blocked_ids})
-    mask_bias_used = -100.0
-print(f"  [vLLM Mask] Blocking {len(blocked_ids)} non-vocab/virtual IDs via logit_bias={mask_bias_used}", flush=True)
+# Tied embeddings can produce high logits for virtual rows. The allowlist
+# excludes those rows and vocab padding while retaining them as valid inputs.
+allowed_ids = list(range(tok_vocab))
+sp_safe = SamplingParams(temperature=0.0, max_tokens=64, allowed_token_ids=allowed_ids)
+sp_ttft = SamplingParams(temperature=0.0, max_tokens=1, allowed_token_ids=allowed_ids)
 
 def get_prefix_cache_stats(engine_llm):
     # Compatible across vLLM v0/v1 engine metrics APIs
@@ -696,13 +720,37 @@ def get_prefix_cache_stats(engine_llm):
         for m in metrics:
             name = getattr(m, "name", "")
             val = getattr(m, "value", 0.0)
-            if "prefix_cache_hits" in name:
+            if name == "vllm:prefix_cache_hits":
                 hits += float(val)
-            elif "prefix_cache_queries" in name:
+            elif name == "vllm:prefix_cache_queries":
                 queries_n += float(val)
         return hits, queries_n
     except Exception:
         return None, None
+
+if smoke_only:
+    shared = prose_ids[:1024]
+    prompts = [
+        TokensPrompt(prompt_token_ids=shared + expert + queries[i])
+        for i, expert in enumerate((e_math, e_if))
+    ]
+    first = llm.generate([prompts[0]], sp_ttft, use_tqdm=False)[0]
+    hits_before, queries_before = get_prefix_cache_stats(llm)
+    second = llm.generate([prompts[1]], sp_ttft, use_tqdm=False)[0]
+    hits_after, queries_after = get_prefix_cache_stats(llm)
+    completions = [list(result.outputs[0].token_ids) for result in (first, second)]
+    if any(not ids or any(t < 0 or t >= tok_vocab for t in ids) for ids in completions):
+        raise RuntimeError(f"Expected real output tokens from both requests, got {completions}")
+    if None in (hits_before, hits_after, queries_before, queries_after):
+        raise RuntimeError("vLLM prefix cache metrics are unavailable")
+    hit_delta = hits_after - hits_before
+    query_delta = queries_after - queries_before
+    if hit_delta <= 0 or query_delta <= 0:
+        raise RuntimeError(f"No measured cache reuse for the shared prefix: hits={hit_delta}, queries={query_delta}")
+    with open(out_json, "w", encoding="utf-8") as f:
+        json.dump({"cache_hits_delta": hit_delta, "cache_queries_delta": query_delta,
+                   "generated_tokens": completions, "shared_prefix_tokens": len(shared)}, f, indent=2)
+    sys.exit(0)
 
 bench_out = {"vllm_version": __import__("vllm").__version__, "orig_vocab": orig_vocab, "virtual_tokens": n_vtoks, "workloads": {}}
 
@@ -774,7 +822,7 @@ for L_shared in (2048, 4096):
 all_v = list(range(orig_vocab, orig_vocab + n_vtoks))
 tenant_sigs = [all_v[i : i + 64] for i in range(32)]
 shared_4k = prose_ids[5000 : 5000 + 4096]
-sp_gen32 = SamplingParams(temperature=0.0, max_tokens=32, logit_bias={tid: mask_bias_used for tid in blocked_ids})
+sp_gen32 = SamplingParams(temperature=0.0, max_tokens=32, allowed_token_ids=allowed_ids)
 bench_out["tenant_scaling_4096"] = {}
 for n_tenants in (4, 16, 24, 32):
     res_n = {}
@@ -830,23 +878,47 @@ print("VLLM_BENCH_DONE", flush=True)
 '''
 
 
-def run_partB_live_vllm_serving(results: Dict[str, Any]):
+def serving_worker_environment(device: torch.device) -> Dict[str, str]:
+    """Expose the selected accelerator as device 0 in the vLLM worker."""
+    env = os.environ.copy()
+    if device.type == "cpu":
+        return env
+
+    visibility_key = "ASCEND_RT_VISIBLE_DEVICES" if device.type == "npu" else "CUDA_VISIBLE_DEVICES"
+    index = device.index
+    if index is None:
+        index = getattr(torch, device.type).current_device()
+
+    visible = env.get(visibility_key)
+    if visible is None:
+        env[visibility_key] = str(index)
+    else:
+        physical_ids = [token.strip() for token in visible.split(",")]
+        if index >= len(physical_ids) or not physical_ids[index]:
+            raise RuntimeError(f"{device} is outside the device list in {visibility_key}")
+        env[visibility_key] = physical_ids[index]
+    return env
+
+
+def run_partB_live_vllm_serving(results: Dict[str, Any], *, device: torch.device, smoke_only: bool = False):
     print("\n=== PART B: Live vLLM Automatic Prefix Caching Multi-Tenant Benchmark ===", flush=True)
     from huggingface_hub import snapshot_download
-    from pathlib import Path
-    import shutil
-    qwen_id = "Jackwang111/M2RL-SFT"
-    base_dir = Path(snapshot_download(qwen_id))
+
+    worker_env = serving_worker_environment(device)
+    base_dir = Path(STUDENT_ID)
+    if not base_dir.is_dir():
+        base_dir = Path(snapshot_download(STUDENT_ID))
     tok = AutoTokenizer.from_pretrained(str(base_dir))
     tok_vocab = len(tok)
 
     # Export real derived virtual-token checkpoint with 2x 64-vector experts (norm-controlled RMS 0.045)
     g = torch.Generator().manual_seed(42)
-    sp_m = torch.randn((64, 2560), generator=g) * 0.045
-    sp_i = torch.randn((64, 2560), generator=g) * 0.045
-    ckpt_dir = Path("/tmp/crsp_vllm_derived_ckpt")
-    if ckpt_dir.exists():
-        shutil.rmtree(ckpt_dir)
+    from transformers import AutoConfig
+
+    hidden_size = AutoConfig.from_pretrained(base_dir).hidden_size
+    sp_m = torch.randn((64, hidden_size), generator=g) * 0.045
+    sp_i = torch.randn((64, hidden_size), generator=g) * 0.045
+    ckpt_dir = Path(tempfile.mkdtemp(prefix="virtual-checkpoint-", dir=OUT_DIR)) / "derived"
     manifest = build_derived_virtual_checkpoint(
         source_model_dir=base_dir,
         dest_dir=ckpt_dir,
@@ -865,43 +937,51 @@ def run_partB_live_vllm_serving(results: Dict[str, Any]):
         import vllm  # noqa: F401
         print(f"  [vLLM] Preinstalled version: {vllm.__version__}", flush=True)
     except ImportError:
+        if device.type == "npu":
+            raise RuntimeError("Run serving with a matching vLLM Ascend installation")
         print("  [vLLM] Installing vllm...", flush=True)
         subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", "vllm"])
 
-    script_p = os.path.join(OUT_DIR, "_vllm_bench_worker.py")
-    out_p = os.path.join(OUT_DIR, "_vllm_bench_out.json")
+    script_p = ckpt_dir.parent / "_vllm_bench_worker.py"
+    out_p = ckpt_dir.parent / "_vllm_bench_out.json"
     with open(script_p, "w", encoding="utf-8") as f:
         f.write(VLLM_BENCH_SUBPROCESS_CODE)
 
     subprocess.check_call([
         sys.executable, script_p, str(ckpt_dir), out_p,
-        str(orig_emb_vocab), str(n_vtoks), str(tok_vocab),
-    ])
+        str(orig_emb_vocab), str(n_vtoks), str(tok_vocab), "smoke" if smoke_only else "benchmark",
+        device.type,
+    ], env=worker_env)
     with open(out_p, "r", encoding="utf-8") as f:
         results["partB_live_vllm_serving"] = json.load(f)
-    save_results(results)
 
 
-def main():
+def main(part: str = "all"):
+    OUT_DIR.mkdir(parents=True, exist_ok=True)
+    device = resolve_device()
+    result_name = "exp15_results.json" if part == "all" else f"exp15_{part.replace('-', '_')}_results.json"
     t0 = time.time()
     print("=" * 92, flush=True)
     print("Suite 13 (exp15): 8B Second-Backbone Validation & Live vLLM Prefix-Caching Benchmark", flush=True)
     print("=" * 92, flush=True)
     results: Dict[str, Any] = {
         "meta": {
-            "gpu": torch.cuda.get_device_name(0),
-            "vram_gb": round(torch.cuda.get_device_properties(0).total_memory / 1e9, 1),
+            "gpu": device_name(device),
+            "vram_gb": round(total_device_memory(device) / 1e9, 1),
         },
         "partA_second_backbone": {},
         "partB_live_vllm_serving": {},
     }
-    save_results(results)
-    run_partB_live_vllm_serving(results)
-    run_partA_second_backbone(results)
+    if part in {"all", "serving", "serving-smoke"}:
+        run_partB_live_vllm_serving(results, device=device, smoke_only=part == "serving-smoke")
+    if part in {"all", "backbone"}:
+        run_partA_second_backbone(results)
     results["total_elapsed_sec"] = round(time.time() - t0, 1)
-    save_results(results)
+    save_results(results, OUT_DIR / result_name)
     print(f"\n=== Suite 13 (exp15) COMPLETE in {results['total_elapsed_sec']:.1f}s ===", flush=True)
 
 
 if __name__ == "__main__":
-    main()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--part", choices=("all", "backbone", "serving", "serving-smoke"), default="all")
+    main(parser.parse_args().part)

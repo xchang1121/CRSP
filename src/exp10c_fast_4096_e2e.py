@@ -21,10 +21,20 @@ from typing import Any, Dict, List
 import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
-sys.path.insert(0, "/content/cspd")
-sys.path.insert(0, "/content/IFBench")
 
-import evaluation_lib as ifbench_eval
+from device_backend import (
+    device_name,
+    load_model_on_device,
+    resolve_device,
+    total_device_memory,
+)
+from experiment_config import (
+    STUDENT_ID,
+    TEACHER_IF_ID as IF_TEACHER_ID,
+    TEACHER_MATH_ID as MATH_TEACHER_ID,
+    experiment_output_dir,
+    load_ifbench_evaluator,
+)
 from benchmarks import (
     strip_thinking,
     verify_ifeval_response,
@@ -58,12 +68,8 @@ from exp10_long_context_attenuation_and_composition import (
     train_input_cspd_sp,
 )
 
-STUDENT_ID = "Jackwang111/M2RL-SFT"
-IF_TEACHER_ID = "Jackwang111/M2RL-RL_IF"
-MATH_TEACHER_ID = "Jackwang111/M2RL-RL_Math"
 
-OUT_DIR = "/content/cspd/exp10c_results"
-os.makedirs(OUT_DIR, exist_ok=True)
+OUT_DIR = experiment_output_dir("exp10c_results")
 RESULT_PATH = os.path.join(OUT_DIR, "exp10c_results.json")
 
 
@@ -73,7 +79,7 @@ def save_results(res: Dict[str, Any]):
 
 
 def _fast_bs(L: int, n_items: int, max_new: int = 1536) -> int:
-    vram = torch.cuda.get_device_properties(0).total_memory / 1e9 if torch.cuda.is_available() else 40.0
+    vram = (total_device_memory(resolve_device()) or 40_000_000_000) / 1e9
     if vram >= 85.0:
         return min(n_items, 48 if L == 0 else 32)
     elif vram >= 75.0:
@@ -184,10 +190,10 @@ def run_ifbench_fast(model, tokenizer, tmpl, ctx_bundle, inps, mode: str,
     for inp, r in zip(inps, outs):
         closed += int("</think>" in r)
         pre_query_res[inp.prompt] = strip_thinking(r)
-    s_ok = sum(int(ifbench_eval.test_instruction_following_strict(inp, pre_query_res).follow_all_instructions) for inp in inps)
+    s_ok = sum(int(load_ifbench_evaluator().test_instruction_following_strict(inp, pre_query_res).follow_all_instructions) for inp in inps)
     inst_l = []
     for inp in inps:
-        inst_l.extend(ifbench_eval.test_instruction_following_strict(inp, pre_query_res).follow_instruction_list)
+        inst_l.extend(load_ifbench_evaluator().test_instruction_following_strict(inp, pre_query_res).follow_instruction_list)
     n = len(inps)
     res = {
         "prompt_strict": round(100.0 * s_ok / n, 2),
@@ -201,6 +207,7 @@ def run_ifbench_fast(model, tokenizer, tmpl, ctx_bundle, inps, mode: str,
 
 
 def main():
+    OUT_DIR.mkdir(parents=True, exist_ok=True)
     t0 = time.time()
     print("=" * 92, flush=True)
     print("Suite 8C (exp10c): Fast Batched L=4096 End-to-End Generation (MATH32, IFEval48, IFBench32)", flush=True)
@@ -222,8 +229,8 @@ def main():
 
     results: Dict[str, Any] = {
         "meta": {
-            "gpu": torch.cuda.get_device_name(0),
-            "vram_gb": round(torch.cuda.get_device_properties(0).total_memory / 1e9, 1),
+            "gpu": device_name(resolve_device()),
+            "vram_gb": round(total_device_memory(resolve_device()) / 1e9, 1),
             "actual_ctx_tokens": {str(k): v["actual_ctx_tokens"] for k, v in ctx_bundles.items()},
         },
         "kvpd_smooth_6pt": {"if": {}, "math": {}},
@@ -250,9 +257,7 @@ def main():
         math_train_cache, math_val_cache = math_all[:-24], math_all[-24:]
 
     print(f"\n--- Loading Frozen Backbone: {STUDENT_ID} ---", flush=True)
-    student = AutoModelForCausalLM.from_pretrained(
-        STUDENT_ID, dtype=torch.bfloat16, device_map="cuda", attn_implementation="sdpa"
-    )
+    student = load_model_on_device(AutoModelForCausalLM, STUDENT_ID, resolve_device())
     for p in student.parameters():
         p.requires_grad_(False)
     student.eval()

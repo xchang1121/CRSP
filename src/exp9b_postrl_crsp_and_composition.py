@@ -31,9 +31,20 @@ import torch
 import torch.nn.functional as F
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
-sys.path.insert(0, "/content/cspd")
-sys.path.insert(0, "/content/IFBench")
 
+from device_backend import (
+    empty_cache,
+    load_model_on_device,
+    resolve_device,
+)
+from experiment_config import (
+    RUN_ROOT,
+    STUDENT_ID,
+    TEACHER_IF_ID as IF_TEACHER_ID,
+    TEACHER_MATH_ID as MATH_TEACHER_ID,
+    experiment_output_dir,
+    load_ifbench_evaluator,
+)
 from cspd_core import ChatTemplateTokens, MuonSoftPrompt, get_qwen_template_tokens, pad_and_stack_train_batch
 from benchmarks import batch_generate_with_soft_prompts, strip_thinking
 from kv_prefix_core import (
@@ -74,15 +85,10 @@ from exp9_multiseed_cr_grpo_and_composition import (
     sample_slot_view_cscr,
     train_doc_cr_sp,
 )
-import evaluation_lib as ifbench_eval
 
-STUDENT_ID = "Jackwang111/M2RL-SFT"
-IF_TEACHER_ID = "Jackwang111/M2RL-RL_IF"
-MATH_TEACHER_ID = "Jackwang111/M2RL-RL_Math"
 
-EXP9_DIR = "/content/cspd/exp9_results"
-OUT_DIR = "/content/cspd/exp9b_results"
-os.makedirs(OUT_DIR, exist_ok=True)
+EXP9_DIR = os.getenv("CRSP_EXP9_DIR", str(RUN_ROOT / "exp9_results"))
+OUT_DIR = experiment_output_dir("exp9b_results")
 
 
 # ---------------------------------------------------------------------------
@@ -96,9 +102,7 @@ def cache_postrl_teacher_top64(
 ) -> List[Dict[str, Any]]:
     t0 = time.time()
     print(f"  [Cache {tag:14s}] Loading {model_id} for {len(prompts)} prompts...", flush=True)
-    teacher = AutoModelForCausalLM.from_pretrained(
-        model_id, dtype=torch.bfloat16, device_map="cuda", attn_implementation="sdpa"
-    )
+    teacher = load_model_on_device(AutoModelForCausalLM, model_id, resolve_device())
     teacher.eval()
     device = next(teacher.parameters()).device
     dtype = next(teacher.parameters()).dtype
@@ -128,7 +132,7 @@ def cache_postrl_teacher_top64(
 
     del teacher
     gc.collect()
-    torch.cuda.empty_cache()
+    empty_cache(resolve_device())
     print(f"  [Cache {tag:14s}] Cached {len(cache)} dense Top-{topk} targets & freed GPU in {time.time()-t0:.1f}s", flush=True)
     return cache
 
@@ -487,10 +491,10 @@ def eval_ifbench64_post_rag(model, tokenizer, tmpl, eval_ctx, inps64, sp_pre_que
     for inp, r in zip(inps64, outs):
         closed += int("</think>" in r)
         pre_query_res[inp.prompt] = strip_thinking(r)
-    s_ok = sum(int(ifbench_eval.test_instruction_following_strict(inp, pre_query_res).follow_all_instructions) for inp in inps64)
+    s_ok = sum(int(load_ifbench_evaluator().test_instruction_following_strict(inp, pre_query_res).follow_all_instructions) for inp in inps64)
     inst_l = []
     for inp in inps64:
-        inst_l.extend(ifbench_eval.test_instruction_following_strict(inp, pre_query_res).follow_instruction_list)
+        inst_l.extend(load_ifbench_evaluator().test_instruction_following_strict(inp, pre_query_res).follow_instruction_list)
     n = len(inps64)
     res = {
         "regime": "PostRAG_Doc",
@@ -519,10 +523,10 @@ def eval_ifbench64_kv_start(model, tokenizer, tmpl, kv_tensor, inps64, tag: str 
     for inp, r in zip(inps64, outs):
         closed += int("</think>" in r)
         pre_query_res[inp.prompt] = strip_thinking(r)
-    s_ok = sum(int(ifbench_eval.test_instruction_following_strict(inp, pre_query_res).follow_all_instructions) for inp in inps64)
+    s_ok = sum(int(load_ifbench_evaluator().test_instruction_following_strict(inp, pre_query_res).follow_all_instructions) for inp in inps64)
     inst_l = []
     for inp in inps64:
-        inst_l.extend(ifbench_eval.test_instruction_following_strict(inp, pre_query_res).follow_instruction_list)
+        inst_l.extend(load_ifbench_evaluator().test_instruction_following_strict(inp, pre_query_res).follow_instruction_list)
     n = len(inps64)
     res = {
         "regime": "Start_KV_Prefix",
@@ -542,6 +546,7 @@ def eval_ifbench64_kv_start(model, tokenizer, tmpl, kv_tensor, inps64, tag: str 
 # ---------------------------------------------------------------------------
 
 def main():
+    OUT_DIR.mkdir(parents=True, exist_ok=True)
     t_start = time.time()
     print("=== Suite 7B (exp9b): Post-RL Direct CS-CR & Algorithm A (Inv-2) CR-SP Comparison ===", flush=True)
     tokenizer = AutoTokenizer.from_pretrained(STUDENT_ID)
@@ -594,9 +599,7 @@ def main():
     )
 
     # Now load Frozen Student ONLY for all remaining training & evaluation!
-    student = AutoModelForCausalLM.from_pretrained(
-        STUDENT_ID, dtype=torch.bfloat16, device_map="cuda", attn_implementation="sdpa"
-    )
+    student = load_model_on_device(AutoModelForCausalLM, STUDENT_ID, resolve_device())
     student.eval()
     for p in student.parameters():
         p.requires_grad = False
@@ -764,7 +767,7 @@ def main():
     be["PostRAG_Bare_Student"] = eval_ifbench64_post_rag(student, tokenizer, tmpl, eval_ctx, ifbench64, sp_pre_query=None, tag="PostRAG Bare Student")
     exp9_algb_path = os.path.join(EXP9_DIR, "sp_if_algb_seed42.pt")
     if os.path.exists(exp9_algb_path):
-        sp_exp9_algb = torch.load(exp9_algb_path, map_location="cuda").float()
+        sp_exp9_algb = torch.load(exp9_algb_path, map_location=resolve_device()).float()
         be["PostRAG_ZeroPostRL_AlgB_L64"] = eval_ifbench64_post_rag(student, tokenizer, tmpl, eval_ctx, ifbench64, sp_pre_query=[sp_exp9_algb], tag="PostRAG ZeroPostRL_AlgB_L64")
         del sp_exp9_algb
     be["PreQuery_PostRL_Direct_L64"] = eval_ifbench64_slots(student, tokenizer, tmpl, eval_ctx, ifbench64, sp_pre_query=[sp_direct_if_l64], tag="PreQuery PostRL_Direct_L64")
@@ -796,8 +799,8 @@ def main():
     de["Single_Doc_CSCR_MuonL128_PostQuery"] = eval_doc36_slots(student, tokenizer, tmpl, eval_ctx, doc_test_rules, doc_test_facts, sp_post_query=[e3_doc_cscr], tag="Single Doc_MuonL128 @ PostQuery")
     exp9_m_path = os.path.join(EXP9_DIR, "sp_math_cscr.pt")
     if os.path.exists(exp9_algb_path) and os.path.exists(exp9_m_path):
-        sp_e9_if = torch.load(exp9_algb_path, map_location="cuda").float()
-        sp_e9_ma = torch.load(exp9_m_path, map_location="cuda").float()
+        sp_e9_if = torch.load(exp9_algb_path, map_location=resolve_device()).float()
+        sp_e9_ma = torch.load(exp9_m_path, map_location=resolve_device()).float()
         de["Triple_ZeroPostRL_FixedDoc_Split"] = eval_doc36_slots(student, tokenizer, tmpl, eval_ctx, doc_test_rules, doc_test_facts, sp_sys_end=[e3_doc_cscr], sp_pre_query=[sp_e9_ma], sp_post_query=[sp_e9_if], tag="Triple ZeroPostRL+Doc128 [PostSys+PreQuery+PostQuery]")
         del sp_e9_if, sp_e9_ma
     de["Triple_PostRL_Direct_Split"] = eval_doc36_slots(student, tokenizer, tmpl, eval_ctx, doc_test_rules, doc_test_facts, sp_sys_end=[e3_doc_cscr], sp_pre_query=[sp_direct_math_l64], sp_post_query=[sp_direct_if_l64], tag="Triple PostRL_Direct [PostSys+PreQuery+PostQuery]")

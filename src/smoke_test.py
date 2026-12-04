@@ -1,5 +1,13 @@
-import os, sys, time, torch
-sys.path.insert(0, "/content/cspd")
+import os
+import sys
+import time
+from pathlib import Path
+
+import torch
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+if Path("/content/cspd").is_dir():
+    sys.path.append("/content/cspd")
 
 from transformers import AutoModelForCausalLM, AutoTokenizer
 from datasets import load_dataset
@@ -11,44 +19,56 @@ from cspd_core import (
     length_normalized_nll_loss,
     MuonSoftPrompt,
 )
-from benchmarks import batch_generate_with_soft_prompts, SUPPORTED_IFEVAL_IDS
+from benchmarks import batch_generate_with_soft_prompts
+from device_backend import (
+    load_model_on_device,
+    memory_allocated,
+    resolve_device,
+)
 
 t0 = time.time()
-MODEL_ID = "Jackwang111/M2RL-SFT"
+MODEL_ID = os.getenv("CRSP_MODEL_ID", "Jackwang111/M2RL-SFT")
+device = resolve_device()
 print(f"Loading tokenizer & model {MODEL_ID}...")
 tok = AutoTokenizer.from_pretrained(MODEL_ID)
-model = AutoModelForCausalLM.from_pretrained(
-    MODEL_ID,
-    dtype=torch.bfloat16,
-    device_map="cuda",
-    attn_implementation="sdpa",
-)
+model = load_model_on_device(AutoModelForCausalLM, MODEL_ID, device)
+model_dtype = model.get_input_embeddings().weight.dtype
 model.eval()
 for p in model.parameters():
     p.requires_grad = False
-print(f"Loaded in {time.time() - t0:.1f}s | VRAM: {torch.cuda.memory_allocated()/1e9:.2f} GB")
+print(
+    f"Loaded in {time.time() - t0:.1f}s | device={device} | "
+    f"allocated={memory_allocated(device) / 1e9:.2f} GB"
+)
 
-# 1. Test soft prompt forward + backward + Muon step with gradient checkpointing
+# 1. Test soft prompt forward, backward, and optimizer update.
 model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
 tmpl = get_qwen_template_tokens(tok)
 sp = init_soft_prompt_from_vocab(model.get_input_embeddings().weight, num_vectors=64, seed=42)
-opt = MuonSoftPrompt([sp], lr=0.03)
+opt = MuonSoftPrompt([sp], lr=0.03) if device.type == "cuda" else torch.optim.AdamW([sp], lr=0.006)
 
 q_ids = tok.encode("What is 17 * 23?", add_special_tokens=False)
 r_ids = tok.encode("<think>\n17*20=340, 17*3=51, 340+51=391.\n</think>\n\\boxed{391}<|im_end|>\n", add_special_tokens=False)
 emb, labels, spans = build_soft_prompt_inputs(
-    model.get_input_embeddings(), tmpl, [sp], q_ids, r_ids, device=torch.device("cuda"), model_dtype=torch.bfloat16
+    model.get_input_embeddings(), tmpl, [sp], q_ids, r_ids, device=device, model_dtype=model_dtype
 )
-out = model(inputs_embeds=emb)
+model.train()
+out = model(inputs_embeds=emb, use_cache=False)
 loss = length_normalized_nll_loss(out.logits, labels)
 loss.backward()
+if sp.grad is None or not torch.isfinite(sp.grad).all() or not torch.isfinite(loss):
+    raise RuntimeError("Soft-prompt training produced a missing or non-finite gradient or loss")
 gnorm = sp.grad.norm().item()
+before = sp.detach().clone()
 opt.step()
+if gnorm == 0 or torch.equal(before, sp) or any(p.grad is not None for p in model.parameters()):
+    raise RuntimeError("Expected a non-zero update to the soft prompt only")
 opt.zero_grad()
 print(f"Train sanity OK | loss={loss.item():.4f} | grad_norm={gnorm:.4f} | spans={spans}")
 
 # 2. Test 4D attention pathway masking (Eq. 6)
 model.gradient_checkpointing_disable()
+model.eval()
 for mode in ["full", "response_only", "input_only", "blocked"]:
     lp, _ = compute_response_logprobs(
         model, model.get_input_embeddings(), tmpl, [sp.detach()], q_ids, r_ids, attention_mode=mode

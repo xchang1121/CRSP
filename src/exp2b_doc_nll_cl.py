@@ -26,15 +26,18 @@ from typing import Any, Dict, List, Optional, Tuple
 
 os.environ["HF_HUB_DISABLE_IMPLICIT_TOKEN"] = "1"
 os.environ["TOKENIZERS_PARALLELISM"] = "false"
-os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
 
-sys.path.insert(0, "/content/cspd")
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
+from device_backend import (
+    load_model_on_device,
+    resolve_device,
+)
+from experiment_config import experiment_output_dir
 from cspd_core import (
     ChatTemplateTokens,
     MuonSoftPrompt,
@@ -51,8 +54,7 @@ from exp2_domain_doc_cl import (
     make_nothink_template,
 )
 
-OUT_DIR = "/content/cspd/exp2b_results"
-os.makedirs(OUT_DIR, exist_ok=True)
+OUT_DIR = experiment_output_dir("exp2b_results")
 
 
 def build_bidir_inputs(
@@ -214,12 +216,11 @@ def distill_doc_nll_bidir(
 
 
 def main():
+    OUT_DIR.mkdir(parents=True, exist_ok=True)
     t_start = time.time()
     print("=== Stage B-v2: Pure Verified NLL + Bidirectional Robust Vertical-Doc Continual Learning ===", flush=True)
     tokenizer = AutoTokenizer.from_pretrained(MODEL_ID)
-    model = AutoModelForCausalLM.from_pretrained(
-        MODEL_ID, dtype=torch.bfloat16, device_map="cuda", attn_implementation="sdpa"
-    )
+    model = load_model_on_device(AutoModelForCausalLM, MODEL_ID, resolve_device())
     model.eval()
     for p in model.parameters():
         p.requires_grad = False

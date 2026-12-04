@@ -30,15 +30,22 @@ from typing import Any, Dict, List, Optional, Tuple
 
 os.environ["HF_HUB_DISABLE_IMPLICIT_TOKEN"] = "1"
 os.environ["TOKENIZERS_PARALLELISM"] = "false"
-os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
 
-sys.path.insert(0, "/content/cspd")
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
+from device_backend import (
+    load_model_on_device,
+    resolve_device,
+)
+from experiment_config import (
+    RUN_ROOT,
+    STUDENT_ID as MODEL_ID,
+    experiment_output_dir,
+)
 from benchmarks import batch_generate_with_soft_prompts
 from cspd_core import ChatTemplateTokens, get_qwen_template_tokens, length_normalized_nll_loss
 from domain_docs_extended import (
@@ -61,15 +68,20 @@ from kv_prefix_core import (
     init_kv_prefix_from_tokens,
 )
 
-MODEL_ID = "Jackwang111/M2RL-SFT"
-OUT_DIR = "/content/cspd/exp5_results"
-os.makedirs(OUT_DIR, exist_ok=True)
+
+OUT_DIR = experiment_output_dir("exp5_results")
 DOM5 = ["A_heliospay", "B_nvx418", "C_lithox9", "D_gridops", "E_customs"]
 
 
 # ---------------------------------------------------------------------------
 # 1. Real Zero-Oracle Hybrid Semantic + Lexical Router (with OOD Abstention)
 # ---------------------------------------------------------------------------
+
+def is_rule_question(question: str) -> bool:
+    """Use the exp5 text heuristic to select the document module."""
+    lower = question.lower()
+    return any(word in lower for word in ("evaluate", "compute", "determine")) and "\n-" in lower
+
 
 class ZeroOracleDomainRouter:
     """
@@ -341,6 +353,7 @@ def eval_v50_with_stale_check(
 # ---------------------------------------------------------------------------
 
 def main():
+    OUT_DIR.mkdir(parents=True, exist_ok=True)
     t_start = time.time()
     print("=== Suite 3 (exp5): 5-Domain Zero-Oracle CL & Version Upgrade Stress Tests ===", flush=True)
     tokenizer = AutoTokenizer.from_pretrained(MODEL_ID)
@@ -348,9 +361,7 @@ def main():
     datasets = build_all_5_datasets(seed=42)
     v50_data = build_v50_dataset(seed=150)
 
-    model = AutoModelForCausalLM.from_pretrained(
-        MODEL_ID, dtype=torch.bfloat16, device_map="cuda", attn_implementation="sdpa"
-    )
+    model = load_model_on_device(AutoModelForCausalLM, MODEL_ID, resolve_device())
     model.eval()
     for p in model.parameters():
         p.requires_grad = False
@@ -374,9 +385,9 @@ def main():
     print("\n=== Block 2: Building 5-Domain KV-CSPD-Doc Library (L_kv=16) ===", flush=True)
     kv_lib: Dict[str, torch.Tensor] = {}
     for dom, fname in [("A_heliospay", "KV_A_16.pt"), ("B_nvx418", "KV_B_16.pt"), ("C_lithox9", "KV_C_16.pt")]:
-        p = os.path.join("/content/cspd/exp4_results", fname)
+        p = os.path.join(os.getenv("CRSP_EXP4_DIR", str(RUN_ROOT / "exp4_results")), fname)
         if os.path.exists(p):
-            kv_lib[dom] = torch.load(p, map_location="cuda")
+            kv_lib[dom] = torch.load(p, map_location=resolve_device())
             print(f"  Loaded cached {dom} from {p}", flush=True)
         else:
             kv_lib[dom], _ = train_kv_prefix_doc(
@@ -416,8 +427,7 @@ def main():
             ok = 0
             by_key: Dict[Tuple[Optional[str], str], List[int]] = {}
             for idx_i, ((rd, _), it) in enumerate(zip(routes, items)):
-                q_low = it["question"].lower()
-                is_rule_q = ("evaluate" in q_low or "compute" in q_low or "determine" in q_low) and ("\n-" in q_low)
+                is_rule_q = is_rule_question(it["question"])
                 sub_mode = "kv" if (strategy == "kv_only" or (strategy == "dual_intent" and is_rule_q)) else (
                     "card" if strategy == "dual_intent" else "both"
                 )

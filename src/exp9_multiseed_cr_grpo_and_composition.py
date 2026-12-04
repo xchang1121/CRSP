@@ -41,12 +41,19 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import torch
 import torch.nn.functional as F
-from datasets import load_dataset
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
-sys.path.insert(0, "/content/cspd")
-sys.path.insert(0, "/content/IFBench")
 
+from device_backend import (
+    load_model_on_device,
+    resolve_device,
+)
+from experiment_config import (
+    STUDENT_ID,
+    experiment_output_dir,
+    load_ifbench_evaluator,
+    read_ifbench_prompts,
+)
 from cspd_core import (
     ChatTemplateTokens,
     get_qwen_template_tokens,
@@ -75,11 +82,9 @@ from exp7_context_robust_sp import (
     hybrid_top64_distill_loss,
     init_anchored_sp,
 )
-import evaluation_lib as ifbench_eval
 
-STUDENT_ID = "Jackwang111/M2RL-SFT"
-OUT_DIR = "/content/cspd/exp9_results"
-os.makedirs(OUT_DIR, exist_ok=True)
+
+OUT_DIR = experiment_output_dir("exp9_results")
 
 MATH_TASK_INST = (
     "Solve the mathematics problem rigorously step by step. Carefully check every algebraic manipulation, "
@@ -110,6 +115,8 @@ FOREIGN_EXPERT_PROMPTS = [
 
 def load_datasets_exp9():
     # 1) google/IFEval: 96 train + 96 strictly disjoint held-out test!
+    from datasets import load_dataset
+
     ds_if = load_dataset("google/IFEval", split="train")
     if_all = []
     for row in ds_if:
@@ -121,7 +128,7 @@ def load_datasets_exp9():
     ifeval_test96 = if_all[96:192]
 
     # 2) IFBench: 64 stratified prompts (2x larger than IFBench32!)
-    ifb_all = ifbench_eval.read_prompt_list("/content/IFBench/data/IFBench_test.jsonl")
+    ifb_all = read_ifbench_prompts()
     step = len(ifb_all) / 64.0
     ifbench64 = [ifb_all[int(i * step)] for i in range(64)]
 
@@ -330,10 +337,10 @@ def eval_ifbench64_slots(
     for inp, r in zip(inps64, outs):
         closed += int("</think>" in r)
         pre_query_res[inp.prompt] = strip_thinking(r)
-    s_ok = sum(int(ifbench_eval.test_instruction_following_strict(inp, pre_query_res).follow_all_instructions) for inp in inps64)
+    s_ok = sum(int(load_ifbench_evaluator().test_instruction_following_strict(inp, pre_query_res).follow_all_instructions) for inp in inps64)
     inst_l = []
     for inp in inps64:
-        inst_l.extend(ifbench_eval.test_instruction_following_strict(inp, pre_query_res).follow_instruction_list)
+        inst_l.extend(load_ifbench_evaluator().test_instruction_following_strict(inp, pre_query_res).follow_instruction_list)
     n = len(inps64)
     res = {
         "prompt_strict": round(100.0 * s_ok / n, 2),
@@ -996,6 +1003,7 @@ def compute_interference_matrix(
 # ---------------------------------------------------------------------------
 
 def main():
+    OUT_DIR.mkdir(parents=True, exist_ok=True)
     t_start = time.time()
     print("=== Suite 7 (exp9): Multi-Seed Alg B (CR-MS-GRPO+) & 3-Expert Arbitrary-Slot Composition ===", flush=True)
     tokenizer = AutoTokenizer.from_pretrained(STUDENT_ID)
@@ -1017,9 +1025,7 @@ def main():
         "rag_ids": tokenizer.encode(EVAL_RAG_BLOCK + "\n\n", add_special_tokens=False),
     }
 
-    student = AutoModelForCausalLM.from_pretrained(
-        STUDENT_ID, dtype=torch.bfloat16, device_map="cuda", attn_implementation="sdpa"
-    )
+    student = load_model_on_device(AutoModelForCausalLM, STUDENT_ID, resolve_device())
     student.eval()
     for p in student.parameters():
         p.requires_grad = False

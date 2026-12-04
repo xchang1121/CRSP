@@ -33,15 +33,25 @@ from typing import Any, Dict, List, Optional, Tuple
 
 os.environ["HF_HUB_DISABLE_IMPLICIT_TOKEN"] = "1"
 os.environ["TOKENIZERS_PARALLELISM"] = "false"
-os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
 
-sys.path.insert(0, "/content/cspd")
 
 import torch
 import torch.nn.functional as F
-from datasets import load_dataset
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
+from device_backend import (
+    empty_cache,
+    load_model_on_device,
+    resolve_device,
+)
+from experiment_config import (
+    STUDENT_ID,
+    TEACHER_IF_ID as IF_TEACHER_ID,
+    TEACHER_MATH_ID as MATH_TEACHER_ID,
+    experiment_output_dir,
+    read_teacher_trace_cache,
+    write_teacher_trace_cache,
+)
 from benchmarks import (
     SUPPORTED_IFEVAL_IDS,
     batch_generate_with_soft_prompts,
@@ -64,12 +74,8 @@ from cspd_core import (
     should_add_prefix,
 )
 
-STUDENT_ID = "Jackwang111/M2RL-SFT"
-MATH_TEACHER_ID = "Jackwang111/M2RL-RL_Math"
-IF_TEACHER_ID = "Jackwang111/M2RL-RL_IF"
 
-OUT_DIR = "/content/cspd/exp1_results"
-os.makedirs(OUT_DIR, exist_ok=True)
+OUT_DIR = experiment_output_dir("exp1_results")
 
 
 # ---------------------------------------------------------------------------
@@ -77,6 +83,8 @@ os.makedirs(OUT_DIR, exist_ok=True)
 # ---------------------------------------------------------------------------
 
 def load_exp1_datasets(seed: int = 42) -> Dict[str, Any]:
+    from datasets import load_dataset
+
     rng = random.Random(seed)
 
     # Math Train: DigitalLearningGmbH/MATH-lighteval (train split, Level 3-4)
@@ -229,18 +237,17 @@ def eval_if_set(
 # ---------------------------------------------------------------------------
 
 def run_phase1_teachers(data: Dict[str, Any], tokenizer, tmpl: ChatTemplateTokens) -> Dict[str, Any]:
-    cache_path = os.path.join(OUT_DIR, "teacher_data.json")
-    if os.path.exists(cache_path):
+    cache_path = OUT_DIR / "teacher_data.json"
+    cached = read_teacher_trace_cache(cache_path)
+    if cached is not None:
         print(f"Loading cached teacher data from {cache_path}", flush=True)
-        return json.load(open(cache_path))
+        return cached
 
     out: Dict[str, Any] = {}
 
     # --- 1A. Math RL Teacher ---
     print(f"\n=== Phase 1A: Loading Math RL Teacher ({MATH_TEACHER_ID}) ===", flush=True)
-    m_teacher = AutoModelForCausalLM.from_pretrained(
-        MATH_TEACHER_ID, dtype=torch.bfloat16, device_map="cuda", attn_implementation="sdpa"
-    )
+    m_teacher = load_model_on_device(AutoModelForCausalLM, MATH_TEACHER_ID, resolve_device())
     m_teacher.eval()
 
     math_t_acc, math_test_recs = eval_math_set(
@@ -274,13 +281,11 @@ def run_phase1_teachers(data: Dict[str, Any], tokenizer, tmpl: ChatTemplateToken
 
     del m_teacher
     gc.collect()
-    torch.cuda.empty_cache()
+    empty_cache(resolve_device())
 
     # --- 1B. IF RL Teacher ---
     print(f"\n=== Phase 1B: Loading IF RL Teacher ({IF_TEACHER_ID}) ===", flush=True)
-    if_teacher = AutoModelForCausalLM.from_pretrained(
-        IF_TEACHER_ID, dtype=torch.bfloat16, device_map="cuda", attn_implementation="sdpa"
-    )
+    if_teacher = load_model_on_device(AutoModelForCausalLM, IF_TEACHER_ID, resolve_device())
     if_teacher.eval()
 
     if_t_strict, if_t_inst, _ = eval_if_set(
@@ -311,10 +316,9 @@ def run_phase1_teachers(data: Dict[str, Any], tokenizer, tmpl: ChatTemplateToken
 
     del if_teacher
     gc.collect()
-    torch.cuda.empty_cache()
+    empty_cache(resolve_device())
 
-    with open(cache_path, "w") as f:
-        json.dump(out, f)
+    write_teacher_trace_cache(cache_path, out)
     return out
 
 
@@ -490,9 +494,7 @@ def run_mechanistic_analysis(
         return {"error": "No valid traces"}
 
     # Load Math RL Teacher alongside Student (2 x 8GB = 16GB fits easily on 40GB A100!)
-    t_model = AutoModelForCausalLM.from_pretrained(
-        MATH_TEACHER_ID, dtype=torch.bfloat16, device_map="cuda", attn_implementation="sdpa"
-    )
+    t_model = load_model_on_device(AutoModelForCausalLM, MATH_TEACHER_ID, resolve_device())
     t_model.eval()
     t_embed = t_model.get_input_embeddings()
     s_embed = student_model.get_input_embeddings()
@@ -550,7 +552,7 @@ def run_mechanistic_analysis(
 
     del t_model
     gc.collect()
-    torch.cuda.empty_cache()
+    empty_cache(resolve_device())
 
     mean_kls = {k: sum(v) / len(v) for k, v in kl_accum.items()}
     kl_S = mean_kls["student"]
@@ -602,6 +604,7 @@ def run_mechanistic_analysis(
 # ---------------------------------------------------------------------------
 
 def main():
+    OUT_DIR.mkdir(parents=True, exist_ok=True)
     t_start = time.time()
     print("=== Stage A: Reproducing Composable Soft-Prompt Distillation (CSPD) ===", flush=True)
     tokenizer = AutoTokenizer.from_pretrained(STUDENT_ID)
@@ -632,9 +635,7 @@ def main():
 
     # Phase 2: Load Frozen Student ONCE
     print(f"\n=== Phase 2: Loading Frozen Student ({STUDENT_ID}) ===", flush=True)
-    student = AutoModelForCausalLM.from_pretrained(
-        STUDENT_ID, dtype=torch.bfloat16, device_map="cuda", attn_implementation="sdpa"
-    )
+    student = load_model_on_device(AutoModelForCausalLM, STUDENT_ID, resolve_device())
     student.eval()
     for p in student.parameters():
         p.requires_grad = False

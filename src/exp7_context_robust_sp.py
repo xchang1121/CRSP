@@ -39,17 +39,14 @@ import json
 import math
 import os
 import random
-import sys
 import time
+from dataclasses import asdict
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 import torch
 import torch.nn.functional as F
-from datasets import load_dataset
 from transformers import AutoModelForCausalLM, AutoTokenizer
-
-sys.path.insert(0, "/content/cspd")
-sys.path.insert(0, "/content/IFBench")
 
 from cspd_core import (
     ChatTemplateTokens,
@@ -68,13 +65,13 @@ from kv_prefix_core import (
     forward_with_kv_prefix,
     init_kv_prefix_from_tokens,
 )
-import evaluation_lib as ifbench_eval
+from device_backend import empty_cache, load_model_on_device, resolve_device, runtime_info
+from experiment_config import (
+    RUN_ROOT, STUDENT_ID, TEACHER_IF_ID, experiment_output_dir, load_ifbench_evaluator, read_ifbench_prompts,
+)
 
-STUDENT_ID = "Jackwang111/M2RL-SFT"
-TEACHER_IF_ID = "Jackwang111/M2RL-RL_IF"
-EXP6_DIR = "/content/cspd/exp6_results"
-OUT_DIR = "/content/cspd/exp7_results"
-os.makedirs(OUT_DIR, exist_ok=True)
+EXP6_DIR = Path(os.getenv("CRSP_EXP6_DIR", str(RUN_ROOT / "exp6_results")))
+OUT_DIR = experiment_output_dir("exp7_results")
 
 IF_TASK_INST = (
     "Carefully read every single explicit and implicit instruction, formatting rule, keyword requirement, "
@@ -438,6 +435,7 @@ def eval_ifbench32_regime(
     soft_prompts: List[torch.Tensor], tag: str = "",
     split_early_sp: Optional[List[torch.Tensor]] = None,
 ) -> Dict[str, Any]:
+    ifbench_eval = load_ifbench_evaluator()
     t0 = time.time()
     torch.manual_seed(42)
     prompts = [x.prompt for x in inps32]
@@ -473,6 +471,9 @@ def eval_ifbench32_regime(
 # ---------------------------------------------------------------------------
 
 def load_datasets_exp7():
+    from datasets import load_dataset
+
+    ifbench_all = read_ifbench_prompts()
     ds_if = load_dataset("google/IFEval", split="train")
     if_train = []
     for row in ds_if:
@@ -482,7 +483,6 @@ def load_datasets_exp7():
     random.Random(2026).shuffle(if_train)
     if_train = if_train[:64]
 
-    ifbench_all = ifbench_eval.read_prompt_list("/content/IFBench/data/IFBench_test.jsonl")
     step = len(ifbench_all) / 32.0
     ifbench32 = [ifbench_all[int(i * step)] for i in range(32)]
     # 24 disjoint IFBench prompts for distributional KL G(A) & drift evaluation
@@ -500,9 +500,7 @@ def precompute_teacher_top64_cache(
     """Load M2RL-RL_IF ONCE, generate rollouts & cache Top-64 dense targets, then free GPU memory."""
     t0 = time.time()
     print("\n=== Step 1: Caching M2RL-RL_IF Dense Top-64 Targets (64 train + 24 val) ===", flush=True)
-    teacher = AutoModelForCausalLM.from_pretrained(
-        TEACHER_IF_ID, dtype=torch.bfloat16, device_map="cuda", attn_implementation="sdpa"
-    )
+    teacher = load_model_on_device(AutoModelForCausalLM, TEACHER_IF_ID, resolve_device())
     teacher.eval()
     device = next(teacher.parameters()).device
     dtype = next(teacher.parameters()).dtype
@@ -541,8 +539,8 @@ def precompute_teacher_top64_cache(
 
     train_cache = pack_items(train_prompts, all_resps[:len(train_prompts)])
     eval_cache = pack_items(eval_prompts, all_resps[len(train_prompts):])
-    del teacher
-    torch.cuda.empty_cache()
+    del pack_items, t_emb, teacher
+    empty_cache(device)
     print(f"  Cached teacher train={len(train_cache)}, eval={len(eval_cache)} in {time.time()-t0:.1f}s", flush=True)
     return train_cache, eval_cache
 
@@ -1056,6 +1054,7 @@ def evaluate_position_matrix(
 
 def main():
     t_start = time.time()
+    device = resolve_device()
     print("=== Suite 5 (exp7): Arbitrary-Position Insertion & Context-Robust Soft Prompt Distillation ===", flush=True)
     tokenizer = AutoTokenizer.from_pretrained(STUDENT_ID)
     tmpl = get_qwen_template_tokens(tokenizer)
@@ -1079,14 +1078,17 @@ def main():
 
     results: Dict[str, Any] = {
         "backbone": STUDENT_ID,
+        "teacher": TEACHER_IF_ID,
+        "runtime": asdict(runtime_info(device)),
         "regimes": REGIMES_ALL,
         "train_meta": {},
         "position_matrix": {},
         "ifbench32_by_position": {},
     }
+    OUT_DIR.mkdir(parents=True, exist_ok=True)
 
     def save():
-        with open(os.path.join(OUT_DIR, "results.json"), "w") as f:
+        with (OUT_DIR / "results.json").open("w", encoding="utf-8") as f:
             json.dump(results, f, indent=2)
 
     # Step 1: Cache Teacher Top-64 logits once, then unload teacher completely
@@ -1095,9 +1097,7 @@ def main():
     )
 
     # Load frozen Pre-RL Student
-    student = AutoModelForCausalLM.from_pretrained(
-        STUDENT_ID, dtype=torch.bfloat16, device_map="cuda", attn_implementation="sdpa"
-    )
+    student = load_model_on_device(AutoModelForCausalLM, STUDENT_ID, device)
     student.eval()
     for p in student.parameters():
         p.requires_grad = False
@@ -1159,8 +1159,8 @@ def main():
     tf_math_path = os.path.join(EXP6_DIR, "sp_tf_math.pt")
 
     kv_tf_l16 = torch.load(kv_tf_path, map_location="cpu") if os.path.exists(kv_tf_path) else None
-    sp_b0 = torch.load(b0_path, map_location="cpu").cuda() if os.path.exists(b0_path) else None
-    sp_tf_math = torch.load(tf_math_path, map_location="cpu").cuda() if os.path.exists(tf_math_path) else None
+    sp_b0 = torch.load(b0_path, map_location="cpu").to(device) if os.path.exists(b0_path) else None
+    sp_tf_math = torch.load(tf_math_path, map_location="cpu").to(device) if os.path.exists(tf_math_path) else None
 
     sp_b1 = None
     if kv_tf_l16 is not None:

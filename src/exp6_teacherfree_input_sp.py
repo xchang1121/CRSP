@@ -32,12 +32,21 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import torch
 import torch.nn.functional as F
-from datasets import load_dataset
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
-sys.path.insert(0, "/content/cspd")
-sys.path.insert(0, "/content/IFBench")
 
+from device_backend import (
+    empty_cache,
+    load_model_on_device,
+    resolve_device,
+)
+from experiment_config import (
+    STUDENT_ID,
+    TEACHER_IF_ID as IF_TEACHER_POSTHOC_ONLY,
+    experiment_output_dir,
+    load_ifbench_evaluator,
+    read_ifbench_prompts,
+)
 from cspd_core import (
     ChatTemplateTokens,
     build_soft_prompt_inputs,
@@ -75,12 +84,9 @@ def pad_kv_train_batch(
         bm[i, :L] = 1
         bl[i, :L] = torch.tensor(lbl, dtype=torch.long, device=device)
     return bi, bm, bl
-import evaluation_lib as ifbench_eval
 
-STUDENT_ID = "Jackwang111/M2RL-SFT"
-IF_TEACHER_POSTHOC_ONLY = "Jackwang111/M2RL-RL_IF"  # ONLY used post-hoc at very end for G(A) measurement!
-OUT_DIR = "/content/cspd/exp6_results"
-os.makedirs(OUT_DIR, exist_ok=True)
+
+OUT_DIR = experiment_output_dir("exp6_results")
 
 IF_TASK_INST = (
     "Carefully read every single explicit and implicit instruction, formatting rule, keyword requirement, "
@@ -285,6 +291,8 @@ def compute_ref_mean_logprobs(
 
 def load_verifiable_datasets():
     # IF training pool: google/IFEval (strictly disjoint from IFBench test!)
+    from datasets import load_dataset
+
     ifeval_ds = load_dataset("google/IFEval", split="train")
     if_pool = []
     for row in ifeval_ds:
@@ -317,7 +325,7 @@ def load_verifiable_datasets():
     math_train_prompts = [x for x in math_all if x["prompt"] not in test_set_prompts][:48]
 
     # Official IFBench test: EXACT SAME 32 stratified prompts as Suite 1 (exp3) for 100% apples-to-apples comparison!
-    all_ifb = ifbench_eval.read_prompt_list("/content/IFBench/data/IFBench_test.jsonl")
+    all_ifb = read_ifbench_prompts()
     rng_ifb = random.Random(42)
     idxs = list(range(len(all_ifb)))
     rng_ifb.shuffle(idxs)
@@ -1003,10 +1011,10 @@ def eval_ifbench40(
         total_chars += len(r)
         p2r[inp.prompt] = strip_thinking(r)
 
-    s_ok = sum(int(ifbench_eval.test_instruction_following_strict(inp, p2r).follow_all_instructions) for inp in inps40)
+    s_ok = sum(int(load_ifbench_evaluator().test_instruction_following_strict(inp, p2r).follow_all_instructions) for inp in inps40)
     inst_l = []
     for inp in inps40:
-        inst_l.extend(ifbench_eval.test_instruction_following_strict(inp, p2r).follow_instruction_list)
+        inst_l.extend(load_ifbench_evaluator().test_instruction_following_strict(inp, p2r).follow_instruction_list)
     n = len(inps40)
     res = {
         "prompt_strict": round(100.0 * s_ok / n, 2),
@@ -1063,8 +1071,8 @@ def posthoc_alignment_check(student, tokenizer, tmpl, sp_dict: Dict[str, torch.T
 
     # Load unseen teacher temporarily on GPU (move student to CPU briefly to stay <20GB VRAM)
     student.cpu()
-    torch.cuda.empty_cache()
-    teacher = AutoModelForCausalLM.from_pretrained(IF_TEACHER_POSTHOC_ONLY, dtype=torch.bfloat16, device_map="cuda", attn_implementation="sdpa")
+    empty_cache(resolve_device())
+    teacher = load_model_on_device(AutoModelForCausalLM, IF_TEACHER_POSTHOC_ONLY, resolve_device())
     teacher.eval()
     torch.manual_seed(999)
     t_prompts = ifbench_prompts[:20]
@@ -1091,7 +1099,7 @@ def posthoc_alignment_check(student, tokenizer, tmpl, sp_dict: Dict[str, torch.T
         cached.append((qi, ri, ti.cpu(), tp.to(torch.float16).cpu(), ent.cpu()))
         del e, l, out
     del teacher
-    torch.cuda.empty_cache()
+    empty_cache(resolve_device())
     student.to(device)
     student.eval()
     s_emb = student.get_input_embeddings()
@@ -1145,13 +1153,14 @@ def posthoc_alignment_check(student, tokenizer, tmpl, sp_dict: Dict[str, torch.T
 # ---------------------------------------------------------------------------
 
 def main():
+    OUT_DIR.mkdir(parents=True, exist_ok=True)
     t_start = time.time()
     print("=== Suite 4 (exp6): Teacher-Free Input-Space Soft Prompt Acquisition & Arbitrary-Context Assembly ===", flush=True)
     tokenizer = AutoTokenizer.from_pretrained(STUDENT_ID)
     tmpl = get_qwen_template_tokens(tokenizer)
     if_train, math_train, math_test, ifbench40 = load_verifiable_datasets()
 
-    student = AutoModelForCausalLM.from_pretrained(STUDENT_ID, dtype=torch.bfloat16, device_map="cuda", attn_implementation="sdpa")
+    student = load_model_on_device(AutoModelForCausalLM, STUDENT_ID, resolve_device())
     student.eval()
     for p in student.parameters():
         p.requires_grad = False
